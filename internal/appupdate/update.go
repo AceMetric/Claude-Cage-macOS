@@ -186,7 +186,7 @@ func allowedURL(u *url.URL, redirect bool) bool {
 		if path == u.Path {
 			return false
 		}
-		if path == "releases" || path == "commits/main" {
+		if path == "releases" || path == maintenanceCommitPath {
 			return true
 		}
 		if comparison, ok := strings.CutPrefix(path, "compare/"); ok {

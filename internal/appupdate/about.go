@@ -14,6 +14,7 @@ import (
 )
 
 const repositoryAPI = "https://api.github.com/repos/" + repository
+const maintenanceCommitPath = "commits/macos-maintenance"
 
 // CheckItem keeps independent failures visible without discarding other results.
 type CheckItem struct {
@@ -88,7 +89,7 @@ func checkSource(ctx context.Context, client *http.Client, current string) Check
 	var latest struct {
 		SHA string `json:"sha"`
 	}
-	if err := metadata(ctx, client, repositoryAPI+"/commits/macos-maintenance", &latest); err != nil {
+	if err := metadata(ctx, client, repositoryAPI+"/"+maintenanceCommitPath, &latest); err != nil {
 		return checkFailure(err)
 	}
 	if !validCommit(latest.SHA) {

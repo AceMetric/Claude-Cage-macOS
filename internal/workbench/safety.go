@@ -967,6 +967,9 @@ func (s *Server) runSafetyCheck() (returned error) {
 		}, func() {
 			s.setMessage("终端或加密 DNS 采样暂时未成功，正在重试；外网保持关闭…")
 		})
+	_ = diagnostics.New(s.profile).Record("info", "safety-probe", fmt.Sprintf(
+		"stage=network terminal_status=%d dns_status=%d terminal_verified=%t dns_verified=%t sample_error=%t gate_error=%t",
+		network.Egress.Status, network.DNS.Status, terminalVerified, dnsVerified, networkErr != nil, evidenceErr != nil))
 	if evidenceErr != nil {
 		return evidenceErr
 	}

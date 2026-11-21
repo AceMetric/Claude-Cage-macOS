@@ -378,7 +378,8 @@ export PATH="$HOME/.local/bin:$PATH"
 package="$HOME/.local/lib/node_modules/@anthropic-ai/claude-code/bin"
 mkdir -p "$HOME/.local/bin" "$package"
 printf 'fund=false\n' > "$HOME/.npmrc"
-printf 'fetch-retries=1\n' > "$HOME/global-npmrc"
+# Set the fixture prefix in npm's config so Homebrew npm does not inherit its own prefix.
+printf 'fetch-retries=1\nprefix=/usr\n' > "$HOME/global-npmrc"
 printf '#!/bin/sh\nprintf "9.9.9 (Claude Code)\\n"\n' > "$package/claude.exe"
 chmod +x "$package/claude.exe"
 if [ "$TEST_INSTALL" = npm ]; then
@@ -400,7 +401,7 @@ test "$(npm prefix --global)" = /usr
 cage_install_tool claude
 cage_install_tool claude
 grep -qx 'fund=false' "$HOME/.npmrc"
-test "$(cat "$HOME/global-npmrc")" = 'fetch-retries=1'
+test "$(cat "$HOME/global-npmrc")" = $'fetch-retries=1\nprefix=/usr'
 if [ "$TEST_INSTALL" = npm ]; then
   grep -qx "prefix=$HOME/.local" "$HOME/.npmrc"
   test "$(npm prefix --global)" = "$HOME/.local"

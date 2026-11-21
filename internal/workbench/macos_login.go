@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/sylvinus/agent-vm/internal/cage"
 	"io"
 	"net"
 	"net/http"
@@ -13,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sylvinus/agent-vm/internal/cage"
 	"github.com/sylvinus/agent-vm/internal/guestos"
 	"github.com/sylvinus/agent-vm/internal/host"
 )
@@ -164,6 +164,10 @@ func (s *Server) macOSLoginWindow(w http.ResponseWriter, r *http.Request) {
 	}
 	var input guestos.MacLoginRequest
 	if !readJSON(w, r, &input) {
+		return
+	}
+	if input.Action == guestos.MacConsoleOpen {
+		http.NotFound(w, r)
 		return
 	}
 	input.Setup = r.URL.Path == "/api/macos/first-setup"

@@ -692,6 +692,16 @@ button.large {
   border: 0;
   color: var(--ink);
 }
+.status-bar .mac-console-button {
+  flex: none;
+  white-space: nowrap;
+}
+@media (max-width: 720px) {
+  .mac-console-button span { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mac-console-button .spin { animation: none; }
+}
 .status-divider {
   height: 10px;
   width: 1px;

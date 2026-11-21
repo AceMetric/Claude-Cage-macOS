@@ -7,7 +7,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -16,6 +15,7 @@ import (
 	"github.com/sylvinus/agent-vm/internal/cage"
 	"github.com/sylvinus/agent-vm/internal/diagnostics"
 	"github.com/sylvinus/agent-vm/internal/guestos"
+	"github.com/sylvinus/agent-vm/internal/vm"
 )
 
 func macOSInstallRecoveryRoute(method, path string) bool {
@@ -133,7 +133,7 @@ func (s *Server) macOSInstallRecovery(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 			cmd := exec.CommandContext(s.operationContext(), s.exe, "guest-os", "macos", "stop")
-			cmd.Env = append(os.Environ(), cage.ConfigEnv+"="+s.configPath)
+			cmd.Env = append(vm.ChildEnv(), cage.ConfigEnv+"="+s.configPath)
 			cmd.Stdout, cmd.Stderr = s.jobs.execution(), s.jobs.execution()
 			return cmd.Run()
 		})
@@ -156,7 +156,7 @@ func (s *Server) macOSInstallRecovery(w http.ResponseWriter, r *http.Request) {
 	case "start":
 		s.launch(w, "macos-install-recovery", func() error {
 			cmd := exec.CommandContext(s.operationContext(), s.exe, "guest-os", "macos", "start")
-			cmd.Env = append(os.Environ(), cage.ConfigEnv+"="+s.configPath)
+			cmd.Env = append(vm.ChildEnv(), cage.ConfigEnv+"="+s.configPath)
 			cmd.Stdout, cmd.Stderr = s.jobs.execution(), s.jobs.execution()
 			return cmd.Run()
 		})

@@ -83,7 +83,20 @@ func serveLogin(ctx context.Context, dir string, surface loginSurface) error {
 			if input.Maintenance != "" {
 				_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
 			}
-			result := s.handle(input)
+			result := reply{}
+			if input.Action == guestos.MacConsoleOpen {
+				// Only this host-owned Unix socket can request the full desktop.
+				// Keep it outside the workbench's restricted login protocol.
+				console, supported := surface.(interface{ OpenConsole() bool })
+				bound, boundErr := guestos.LoadMacOSProfile(s.profile)
+				if supported && boundErr == nil && bound != nil && bound.SetupID == "" && console.OpenConsole() {
+					result = reply{ConsoleOpened: true}
+				} else {
+					result = reply{Error: "客机控制台尚未就绪，请启动环境后重试。"}
+				}
+			} else {
+				result = s.handle(input)
+			}
 			if err := json.NewEncoder(conn).Encode(result); err != nil && result.Session != "" {
 				s.close()
 			}

@@ -11,6 +11,7 @@ import (
 
 	"github.com/sylvinus/agent-vm/internal/cage"
 	"github.com/sylvinus/agent-vm/internal/host"
+	"github.com/sylvinus/agent-vm/internal/vm"
 )
 
 // The entry and the local workload must never share a controller lock,
@@ -74,7 +75,7 @@ func DesktopEntry(fullConfig string, opts DesktopOptions) (DesktopResult, error)
 		}
 		cmd := exec.Command(exe, "serve-desktop")
 		cmd.Dir = profile
-		cmd.Env = append(os.Environ(), cage.ConfigEnv+"="+fullConfig)
+		cmd.Env = append(vm.ChildEnv(), cage.ConfigEnv+"="+fullConfig)
 		detachController(cmd)
 		if err := cmd.Start(); err != nil {
 			return err

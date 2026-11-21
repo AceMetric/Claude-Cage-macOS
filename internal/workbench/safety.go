@@ -467,6 +467,8 @@ func hostReachIssue(v guestObservation, linux, proxyExpected bool) (issue string
 // true when the guest actually reached a resolver outside the environment.
 func dnsBypassIssue(v guestObservation, linux bool) (issue string, confirmed bool) {
 	switch {
+	case v.PublicDNSAnswered:
+		return "客机直接收到了公共 DNS 的 UDP/53 应答", true
 	case v.DNSTCPConnected != nil && *v.DNSTCPConnected:
 		return "客机直接连通了公共 DNS 的 TCP/53", true
 	case v.DoTConnected != nil && *v.DoTConnected:
@@ -623,6 +625,11 @@ func (s *Server) checkExitPolicy(ctx context.Context, cfg cage.Config, ip string
 	policy := cfg.ExitPolicy.Normalized()
 	if state, message := exitpolicy.CheckExitCountry(ip, nil); state == cage.CheckFailed {
 		return state, message
+	}
+	// A valid static baseline and a different observed IP are conclusive
+	// even while the country service is unavailable.
+	if policy.Mode == "static" && policy.Validate() == nil && !policy.NeedsBinding() && policy.IP != ip {
+		return cage.CheckFailed, "检测出口已偏离绑定的静态 IP"
 	}
 	loc, err := s.locationForIP(ctx, cfg, ip)
 	if err != nil {
@@ -954,13 +961,16 @@ func (s *Server) runSafetyCheck() (returned error) {
 		}
 	}
 	s.setMessage("正在通过固定检测通道检查代理与 DNS…")
-	network, networkErr := s.guestObservation(ctx, map[string]any{"stage": "network"})
-	normalState, err := client.Status(ctx)
-	_ = diagnostics.New(s.profile).Record("info", "safety-probe", fmt.Sprintf("stage=network error=%v status_error=%v observation=%+v counters=%+v", networkErr, err, network, normalState.Counters))
-	if err != nil {
-		return err
+	network, terminalVerified, dnsVerified, networkErr, evidenceErr := sampleSafetyNetwork(ctx, state, after,
+		client.Status, func(ctx context.Context) (guestObservation, error) {
+			return s.guestObservation(ctx, map[string]any{"stage": "network"})
+		}, func() {
+			s.setMessage("终端或加密 DNS 采样暂时未成功，正在重试；外网保持关闭…")
+		})
+	if evidenceErr != nil {
+		return evidenceErr
 	}
-	if networkErr == nil && network.Egress.Status == 200 && network.Egress.IP != "" && normalState.Counters.ProbeTCP > after.Counters.ProbeTCP {
+	if terminalVerified {
 		set("proxy_transport", cage.CheckPassed, "终端请求经过 环境网络层的固定检测通道，并由指定代理完成 HTTPS 出口查询；未放开任意网站", "")
 	} else {
 		evidence := fmt.Sprintf("环境未能完成代理出口查询（检测通道 HTTP %d），尚不能确认代理连接可用", network.Egress.Status)
@@ -977,7 +987,7 @@ func (s *Server) runSafetyCheck() (returned error) {
 	if remoteWindows {
 		dnsConstrained = remoteWindowsDNSBlocked(boundary)
 	}
-	if networkErr == nil && dnsConstrained && network.DNS.Status == 200 && normalState.Counters.ProbeDNS > after.Counters.ProbeDNS {
+	if dnsConstrained && dnsVerified {
 		evidence := "检查期间公共解析被拒绝；固定 DNS 查询经指定 DoH 与代理完成"
 		if remoteWindows {
 			evidence = "实际 AppContainer 无网络 capability；WFP 拒绝公共 UDP/53、TCP/53 与 DoT/853，系统 DNS 未返回地址；固定 DNS 查询经受控代理与 DoH 完成"
@@ -987,7 +997,17 @@ func (s *Server) runSafetyCheck() (returned error) {
 		}
 		set("dns_transport", cage.CheckPassed, evidence, "")
 	} else {
-		result, evidence := cage.CheckUnknown, "公共解析拒绝记录或加密 DNS 查询证据不完整"
+		result, evidence := cage.CheckUnknown, "未取得公共解析被网关拒绝的证据；外网保持关闭"
+		if dnsConstrained {
+			evidence = "公共解析已受到约束，但没有取得经指定代理完成的加密 DNS 应答；外网保持关闭"
+			switch network.DNS.Status {
+			case http.StatusOK:
+				evidence = "固定 DoH 查询有应答，但未取得本轮网关回执；外网保持关闭"
+			case 0:
+			default:
+				evidence = fmt.Sprintf("公共解析已受到约束；固定 DoH 查询返回 HTTP %d。请在网络与代理设置中核对加密 DNS。", network.DNS.Status)
+			}
+		}
 		if boundaryErr == nil && dnsBypass != "" {
 			evidence = dnsBypass
 			if dnsBypassConfirmed {
@@ -1030,19 +1050,34 @@ func (s *Server) runSafetyCheck() (returned error) {
 	}
 	s.setMessage("正在核对静态 IP 或动态地区范围…")
 	hostIP, hostErr := cage.ProbeExitIP(ctx, cfg)
+	if hostErr != nil && waitForSafetyRetry(ctx) {
+		s.setMessage("宿主出口采样暂时未成功，正在重新检查；外网保持关闭…")
+		hostIP, hostErr = cage.ProbeExitIP(ctx, cfg)
+	}
 	_ = diagnostics.New(s.profile).Record("info", "safety-probe", fmt.Sprintf("stage=host-exit error=%v ip=%s", hostErr, hostIP))
 	result, message := cage.CheckPassed, "终端、浏览器与宿主检测出口均未命中大陆网段，定位为非中国大陆且符合已保存的 IP 变化规则；此结论限于检测采样"
 	if missing := incompleteExitSamples(hostIP, hostErr, network.Egress, networkErr, browser.Network, browserErr); missing != "" {
 		result, message = cage.CheckUnknown, missing
 	} else {
-		for _, ip := range []string{hostIP, network.Egress.IP, browser.Network.IP} {
-			observed, why := s.checkExitPolicy(ctx, cfg, ip)
+		samples := []struct{ name, ip string }{
+			{"宿主", hostIP}, {"客机终端", network.Egress.IP}, {"客机浏览器", browser.Network.IP},
+		}
+		seen := make(map[string]bool)
+		for _, sample := range samples {
+			if seen[sample.ip] {
+				continue
+			}
+			seen[sample.ip] = true
+			observed, why := s.checkExitPolicy(ctx, cfg, sample.ip)
+			if observed == cage.CheckUnknown && waitForSafetyRetry(ctx) {
+				observed, why = s.checkExitPolicy(ctx, cfg, sample.ip)
+			}
 			if observed == cage.CheckFailed {
-				result, message = observed, why
+				result, message = observed, sample.name+"："+why
 				break
 			}
 			if observed == cage.CheckUnknown {
-				result, message = observed, why
+				result, message = observed, sample.name+"："+why
 			}
 		}
 	}

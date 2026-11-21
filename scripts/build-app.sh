@@ -3,15 +3,15 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 if [[ "$(uname -s)" != Darwin ]]; then echo 'Cage.app must be built on macOS.' >&2; exit 1; fi
 case "${1:-}" in ''|--install|--macos-trial|--install-macos-trial|--intel-macos-test) ;; *) echo 'Usage: scripts/build-app.sh [--install|--macos-trial|--install-macos-trial|--intel-macos-test]' >&2; exit 2 ;; esac
-bundle_id=io.github.lee-xeo.claude-cage
-app_name=Cage
+bundle_id=io.github.lee-xeo.claude-cage.macos-maintenance
+app_name='Cage macOS Maintenance'
 if [[ "${1:-}" == *macos-trial ]]; then
-  bundle_id+=.macos-trial
+  bundle_id=io.github.lee-xeo.claude-cage.macos-trial
   app_name='Cage macOS'
 fi
 if [[ "${1:-}" == --intel-macos-test ]]; then
   [[ $(uname -m) == x86_64 ]] || { echo 'Intel test packages require an Intel Mac.' >&2; exit 2; }
-  bundle_id+=.intel-macos-test
+  bundle_id=io.github.lee-xeo.claude-cage.intel-macos-test
   app_name='Cage Intel'
 fi
 installed_app="$HOME/Applications/$app_name.app"
@@ -28,7 +28,7 @@ check_destination() {
     exit 1
   fi
   local running_pids
-  running_pids="$(/usr/sbin/lsof -t "$target/Contents/MacOS/Cage" "$target/Contents/Resources/cage" 2>/dev/null || true)"
+  running_pids="$(/usr/sbin/lsof -n -P -a -d txt -t -- "$target/Contents/MacOS/Cage" "$target/Contents/Resources/cage" 2>/dev/null || true)"
   if [[ -n "$running_pids" ]]; then
     echo 'Cage is running from this destination. Quit it before replacing the App.' >&2; exit 1
   fi
@@ -110,6 +110,10 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
 </dict></plist>
 PLIST
+# Strip File Provider attributes from the staged bundle before sealing it.
+# Copied licenses can retain read-only permissions from the Go module cache.
+chmod -R u+w "$bundle"
+xattr -cr "$bundle"
 sign=(codesign --force --sign "$identity")
 if [[ "$identity" != - ]]; then sign+=(--timestamp --options runtime); fi
 "${sign[@]}" --entitlements third_party/lima/vz.entitlements "$bundle/Contents/Resources/cage"
@@ -148,19 +152,7 @@ if [[ "${1:-}" == --install* ]]; then
     exit 1
   fi
   printf 'Installed: %s\n' "$installed_app"
-  # An installed build has one launchable copy. Remove the staging build too,
-  # along with historical validation copies, after the installed App verifies.
+  # This build has its own bundle ID and profile. Keep other Cage installations
+  # available for rollback, including the original app in /Applications.
   codesign --verify --deep --strict --verbose=2 "$installed_app"
-  if [[ "${1:-}" == --install-macos-trial ]]; then
-    # Normal release cleanup scans other Cage installations. The trial has a separate identity.
-    if [[ ! "$bundle" -ef "$installed_app" ]]; then mv "$bundle" "$build_stage/installed-trial.app"; fi
-    exit 0
-  fi
-  node scripts/cleanup-apps.mjs --keep "$installed_app" \
-    --root "$bundle" --root "$PWD/_output" --root "$HOME/Applications" \
-    --root /Applications --root "$HOME/.claude-cage-validation"
-else
-  if [[ -z "${CAGE_BUILD_OUTPUT:-}" && "${1:-}" != --macos-trial && "${1:-}" != --intel-macos-test ]]; then
-    node scripts/cleanup-apps.mjs --keep "$bundle" --root "$PWD/_output"
-  fi
 fi

@@ -159,6 +159,15 @@ func TestRuntimeUsesRedundantBootstrapWithoutChangingBusinessDNS(t *testing.T) {
 	if !reflect.DeepEqual(config.DNS.Names, []string{"https://1.1.1.1/dns-query#" + Group}) || !reflect.DeepEqual(config.Rules, []string{"MATCH," + Group}) {
 		t.Fatal("bootstrap fallback changed business routing", config)
 	}
+	s.GuestDNS = "https://resolver.example.test/dns-query"
+	wire, err = s.Runtime(t.TempDir())
+	if err != nil || yaml.Unmarshal(wire, &config) != nil {
+		t.Fatalf("render saved DoH configuration: %v", err)
+	}
+	if !reflect.DeepEqual(config.DNS.Names, []string{s.GuestDNS + "#" + Group}) ||
+		!reflect.DeepEqual(config.DNS.Default, want) || !reflect.DeepEqual(config.DNS.Proxy, want) {
+		t.Fatal("saved DoH must use the selected route without changing bootstrap", config.DNS)
+	}
 }
 
 func TestInfrastructureDNSLiveIntegration(t *testing.T) {

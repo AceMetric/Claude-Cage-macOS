@@ -323,6 +323,7 @@ func (s *Server) applyProxy(p managedproxy.Store, old cage.Config, resumeVersion
 	if err != nil {
 		return err
 	}
+	p.GuestDNS = old.DNSURL
 	s.setMessage("正在验证节点配置…")
 	if err := validateProxyCore(ctx, s.profile, p); err != nil {
 		return err

@@ -12,6 +12,7 @@ import (
 	"image"
 	_ "image/jpeg"
 	"image/png"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -190,6 +191,19 @@ func (a *localAccount) viewFor(desktop bool) accountView {
 }
 
 func (a *localAccount) access() (context.Context, bool) { return a.accessFor(true, false) }
+
+// First run and locked accounts both use 423. The recovery header keeps the
+// existing authorization boundary while giving the CLI the correct next step.
+func (a *localAccount) markMissingAccount(w http.ResponseWriter) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.record == nil {
+		w.Header().Set("X-Cage-Recovery", accountMissingRecovery)
+	}
+}
 
 func (a *localAccount) accessFor(desktop, pairedPhone bool) (context.Context, bool) {
 	if a == nil {

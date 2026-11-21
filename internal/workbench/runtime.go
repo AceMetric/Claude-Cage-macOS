@@ -21,6 +21,7 @@ import (
 	"github.com/sylvinus/agent-vm/internal/host"
 	"github.com/sylvinus/agent-vm/internal/hostimage"
 	"github.com/sylvinus/agent-vm/internal/managedproxy"
+	"github.com/sylvinus/agent-vm/internal/vm"
 )
 
 var loadConfig = cage.Load
@@ -294,7 +295,7 @@ func (s *Server) runCage(args ...string) error {
 			cmd.Dir = s.profile
 		}
 	}
-	cmd.Env = append(os.Environ(), cage.ConfigEnv+"="+s.configPath)
+	cmd.Env = append(vm.ChildEnv(), cage.ConfigEnv+"="+s.configPath)
 	execution := s.jobs.execution()
 	if len(args) == 1 && args[0] == "setup" {
 		cmd.Env = append(cmd.Env, "CAGE_SETUP_PROGRESS=1")
@@ -403,7 +404,9 @@ func (s *Server) startEnvironment(syncTimezone bool) error {
 			return e
 		}
 		bound, _ := managedproxy.BoundInterface(filepath.Join(managedproxy.Dir(s.profile), "config.yaml"))
-		if bound != name || !managedproxy.Running(s.operationContext(), s.profile, p) {
+		// Settings already restart the guest. Regenerate the core during that
+		// restart so its selected-route resolver and guest DoH agree.
+		if bound != name || p.CoreDNS() != cfg.DNSURL || !managedproxy.Running(s.operationContext(), s.profile, p) {
 			// Every core start changes the report generation, including recovery.
 			if e = s.activateProxy(p, cfg); e != nil {
 				return e

@@ -6,6 +6,42 @@
 
 static VZVirtualMachine *machine;
 static CageGuestSetupView *loginView;
+static NSWindow *consoleWindow;
+static VZVirtualMachineView *consoleView;
+
+// The native display borrows the running machine on the hostagent main thread.
+// Closing its NSWindow only hides the viewport. Lima still owns stop and disk
+// lifetime, including when the hostagent was started for an offline guest.
+bool cageConsoleOpen(void) {
+    __block BOOL opened = NO;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        if (!machine || machine.state != VZVirtualMachineStateRunning) return;
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        if (!consoleWindow) {
+            NSRect frame = NSMakeRect(0, 0, 1120, 700);
+            consoleWindow = [[NSWindow alloc] initWithContentRect:frame
+                styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                    NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
+                backing:NSBackingStoreBuffered defer:NO];
+            consoleWindow.title = @"Cage 客机控制台";
+            consoleWindow.releasedWhenClosed = NO;
+            consoleWindow.contentMinSize = NSMakeSize(640, 400);
+            consoleWindow.contentAspectRatio = NSMakeSize(16, 10);
+            consoleView = [[VZVirtualMachineView alloc] initWithFrame:frame];
+            consoleView.virtualMachine = machine;
+            consoleView.automaticallyReconfiguresDisplay = NO;
+            consoleView.capturesSystemKeys = YES;
+            consoleWindow.contentView = consoleView;
+            [consoleWindow center];
+        }
+        if (consoleWindow.isMiniaturized) [consoleWindow deminiaturize:nil];
+        [consoleWindow makeKeyAndOrderFront:nil];
+        [consoleWindow makeFirstResponder:consoleView];
+        [NSApp activateIgnoringOtherApps:YES];
+        opened = YES;
+    });
+    return opened;
+}
 // Match the virtual Mac's scanout. The input protocol retains its original
 // 16:10 coordinate system, regardless of host window size or display scaling.
 static const CGFloat scanWidth = 1920, scanHeight = 1200;
@@ -16,6 +52,8 @@ void cageLoginLoop(void *ref) {
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyProhibited];
         [app run];
+        consoleView.virtualMachine = nil;
+        [consoleWindow close]; consoleWindow = nil; consoleView = nil;
         [loginView close]; loginView = nil; machine = nil;
     }
 }

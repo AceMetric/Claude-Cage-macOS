@@ -175,6 +175,16 @@ func run() int {
 	if err != nil {
 		return fail(err)
 	}
+	if len(args) == 1 && args[0] == "open-macos-console" {
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		if err := guestos.OpenMacConsole(ctx, filepath.Dir(path)); err != nil {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]string{"message": err.Error()})
+			return 1
+		}
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]bool{"ok": true})
+		return 0
+	}
 	store := diagnostics.New(filepath.Dir(path))
 	diagnostics.SetDefault(store)
 	if args[0] == "windows-network-host" {

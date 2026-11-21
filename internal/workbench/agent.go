@@ -141,7 +141,7 @@ func AgentOperations() []AgentOperation {
 	for _, action := range []string{"candidate", "commit", "cancel", "disconnect", "local-stop"} {
 		post("client."+action, "Use the desktop chooser's same explicit connection/candidate protocol", "/api/client/"+action, from(switchRequest{}))
 	}
-	post("client.trusted-login", "Use create/resume/enable/disable/protect through the desktop's native trusted-login owner", "/api/client/trusted-login", object(map[string]string{"action": "string", "password": "string", "connection_id": "string"}))
+	post("client.trusted-login", "Use resume/enable/disable/protect through the desktop's native trusted-login owner; a fresh profile registers with account.create first", "/api/client/trusted-login", object(map[string]string{"action": "string", "password": "string", "connection_id": "string"}))
 	post("native.submit", "Queue an existing native bridge action or clientPreferences request for the desktop window; use desktop scope", "/api/agent/native", object(map[string]string{"request": "object", "connection_id": "string"}))
 
 	get("diagnostics.status", "Read log collection status", "/api/diagnostics")
@@ -157,6 +157,20 @@ type AgentError struct {
 }
 
 func (e *AgentError) Error() string { return e.Message }
+
+const accountMissingRecovery = "account-missing"
+
+// agentResponseError maps a controller response. Its recovery header names a
+// more specific next step than the status code alone.
+func agentResponseError(code int, recovery string) *AgentError {
+	e := agentHTTPError(code)
+	if code == http.StatusLocked && recovery == accountMissingRecovery {
+		e.Code = "account_missing"
+		e.Message = "Create the Cage account before configuring the environment."
+		e.NextAction = "account.create"
+	}
+	return e
+}
 
 func agentHTTPError(code int) *AgentError {
 	e := &AgentError{Code: "request_rejected", Message: "Cage rejected the operation. Check the input and run doctor.", NextAction: "doctor", HTTPStatus: code}

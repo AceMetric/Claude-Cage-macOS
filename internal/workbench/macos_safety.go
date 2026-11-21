@@ -301,6 +301,12 @@ func (s *Server) checkMacOSNetwork() error {
 		if state.Configuration != cfg.Fingerprint() {
 			return errors.New("网络设置已保存，请重启 macOS 客机，登录后重新检测")
 		}
+		// A native guest starts through its own lifecycle. Once its gate has
+		// loaded the new settings, reload the core with the same saved DoH.
+		// activateProxy revokes the previous grant and performs a fresh check.
+		if store.CoreDNS() != cfg.DNSURL {
+			return s.activateProxy(store, cfg)
+		}
 	}
 	ctx := s.operationContext()
 	if !managedproxy.Running(ctx, s.profile, store) {

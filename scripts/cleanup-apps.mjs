@@ -26,7 +26,8 @@ function isCage(bundle) {
 function inUse(bundle) {
   const files = ["Contents/MacOS/Cage", "Contents/Resources/cage"].map((file) => path.join(bundle, file));
   try {
-    return execFileSync("/usr/sbin/lsof", ["-t", ...files], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() !== "";
+    // Finder and indexers can read binaries without executing them.
+    return execFileSync("/usr/sbin/lsof", ["-n", "-P", "-a", "-d", "txt", "-t", "--", ...files], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() !== "";
   } catch (error) {
     if (String(error.stdout || "").trim()) return true;
     if (error.status === 1) return false;
@@ -49,6 +50,7 @@ export async function cleanupApps({ keep, roots, onInUse = () => {}, onModified 
     retained.add(await realpath(bundle));
   }
   const removed = [];
+  const visited = new Set();
   async function visit(directory) {
     let stat;
     try {
@@ -59,7 +61,8 @@ export async function cleanupApps({ keep, roots, onInUse = () => {}, onModified 
     }
     if (!stat.isDirectory() || stat.isSymbolicLink()) return;
     const canonical = await realpath(directory);
-    if (retained.has(canonical)) return;
+    if (retained.has(canonical) || visited.has(canonical)) return;
+    visited.add(canonical);
     if (directory.endsWith(".app")) {
       if (isCage(directory)) {
         if (!intact(directory)) {

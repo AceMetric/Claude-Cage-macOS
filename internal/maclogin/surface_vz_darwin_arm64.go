@@ -36,6 +36,8 @@ func init() {
 
 type vzSurface struct{}
 
+func (vzSurface) OpenConsole() bool { return bool(C.cageConsoleOpen()) }
+
 func (vzSurface) Enable(v bool)       { C.cageLoginEnable(C.bool(v)) }
 func (vzSurface) Click(x, y int) bool { return bool(C.cageLoginClick(C.int(x), C.int(y))) }
 func (vzSurface) Key(code int, shift bool) bool {

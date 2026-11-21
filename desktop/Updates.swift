@@ -7,6 +7,7 @@ let cageUpdateBundleID = "io.github.lee-xeo.claude-cage"
 
 enum CageProfile {
     static var clientOnly: Bool { Bundle.main.object(forInfoDictionaryKey: "CageClientOnly") as? Bool == true }
+    static var maintenance: Bool { Bundle.main.bundleIdentifier == cageUpdateBundleID + ".macos-maintenance" }
     static var macGuestTrial: Bool { Bundle.main.bundleIdentifier == cageUpdateBundleID + ".macos-trial" }
     static var intelMacTest: Bool { Bundle.main.bundleIdentifier == cageUpdateBundleID + ".intel-macos-test" }
     static func configURL() -> URL {
@@ -15,6 +16,9 @@ enum CageProfile {
         }
         if let path = ProcessInfo.processInfo.environment["CLAUDE_CAGE_CONFIG"], !path.isEmpty {
             return URL(fileURLWithPath: path).standardizedFileURL
+        }
+        if maintenance {
+            return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude-cage-macos-maintenance/config.json")
         }
         if intelMacTest {
             return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude-cage-intel-test/config.json")
@@ -282,6 +286,12 @@ final class CageAppUpdater {
         }
     }
     func handle(_ operation: String) -> [String: Any] {
+        if Bundle(url: bundleURL)?.bundleIdentifier == cageUpdateBundleID + ".macos-maintenance" {
+            if state["phase"] as? String != "manual" {
+                change(["phase": "manual", "message": "macOS 客机维护版通过 fork 的独立安装包更新。"])
+            }
+            return state
+        }
         if Bundle(url: bundleURL)?.bundleIdentifier == cageUpdateBundleID + ".intel-macos-test" {
             if state["phase"] as? String != "manual" {
                 change(["phase": "manual", "message": "Intel 测试版通过独立测试包更新。"])

@@ -8,6 +8,7 @@ import {
   Globe2,
   LoaderCircle,
   MapPin,
+  Monitor,
   MoreHorizontal,
   Power,
   RefreshCw,
@@ -130,6 +131,24 @@ function App() {
     : clientStatus;
   const system = status?.guest_system || account?.guest_system;
   const macGuest = system === "macos";
+  const consoleAvailable = Boolean(window.cageMacConsoleAvailable && macGuest &&
+    !account?.initial_mac_setup && status?.vm_running && getClientContext().mode === "local");
+  const [consoleOpening, setConsoleOpening] = useState(false);
+  const [consoleError, setConsoleError] = useState("");
+  const consoleInFlight = useRef(false);
+  useEffect(() => {
+    if (!window.cageMacConsoleAvailable) return;
+    native("macConsoleAvailability", { available: consoleAvailable }).catch(() => {});
+    return () => { native("macConsoleAvailability", { available: false }).catch(() => {}); };
+  }, [consoleAvailable]);
+  const openMacConsole = async () => {
+    if (!consoleAvailable || consoleInFlight.current) return;
+    consoleInFlight.current = true;
+    setConsoleOpening(true);
+    try { await native("macConsole"); }
+    catch (error) { setConsoleError(error.message); }
+    finally { consoleInFlight.current = false; setConsoleOpening(false); }
+  };
   const nativeGuestLabel = {macos: "macOS", "windows-11": "Windows", "windows-remote": "Windows 云端"}[system];
   const { active } = layout;
   const setActive = id => setLayout(previous => focusTab(previous, id));
@@ -1071,6 +1090,10 @@ function App() {
         if (command === "closeTab") document.dispatchEvent(new Event("cage-close-modal"));
         return;
       }
+      if (command === "macConsole") {
+        await openMacConsole();
+        return;
+      }
       if (command === "settings") {
         if (!projectDialog && !rename && !dialog) openSettings();
         return;
@@ -1338,6 +1361,12 @@ function App() {
     onRecover={() => recoverEditor(tab)} />;
   const dialogs = (
     <>
+      {consoleError && (
+        <Modal title="无法打开客机控制台" onClose={() => setConsoleError("")}
+          footer={<button className="primary" onClick={() => setConsoleError("")}>关闭</button>}>
+          <div className="modal-body"><p>{consoleError}</p></div>
+        </Modal>
+      )}
       {dialog && (
         <Modal
           title={dialog.title}
@@ -1912,6 +1941,13 @@ function App() {
               selected={proxy?.selected}
             />
             <span className="status-spacer" />
+            {consoleAvailable && (
+              <button className="mac-console-button" title="客机控制台" aria-label="客机控制台"
+                disabled={consoleOpening} aria-busy={consoleOpening} onClick={openMacConsole}>
+                {consoleOpening ? <LoaderCircle className="spin" size={12} /> : <Monitor size={12} />}
+                <span>客机控制台</span>
+              </button>
+            )}
             <AudioControls audio={audio} />
             <EnvironmentClock timezone={settings.timezone} clock12Hour={settings.clock_12_hour} />
             <span className="status-feedback" role="status">

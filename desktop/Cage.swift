@@ -36,6 +36,8 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
     private var completeUpdateButton: NSButton!
     private var existingEnvironmentButton: NSButton!
     private var completeUpdateMenu: NSMenuItem!
+    private var consoleMenu: NSMenuItem?
+    private var consoleOpening = false
     private var controllerNeedsUpdate = false
     private var appUpdater: CageAppUpdater!
 
@@ -76,6 +78,11 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         config.websiteDataStore = .default()
         config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "cage")
         config.userContentController.addUserScript(WKUserScript(source: "window.cageNativeIMEAvailable = true;", injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        #if arch(arm64)
+        if !CageProfile.clientOnly {
+            config.userContentController.addUserScript(WKUserScript(source: "window.cageMacConsoleAvailable = true;", injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        }
+        #endif
         webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -170,6 +177,13 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         edit.addItem(withTitle: "全选", action: #selector(editSelectAll), keyEquivalent: "a")
         let editItem = NSMenuItem(title: "编辑", action: nil, keyEquivalent: ""); editItem.submenu = edit; main.addItem(editItem)
         let view = NSMenu(title: "窗口")
+        #if arch(arm64)
+        if !CageProfile.clientOnly {
+            consoleMenu = view.addItem(withTitle: "客机控制台", action: #selector(showMacConsole), keyEquivalent: "")
+            consoleMenu?.isHidden = true
+            view.addItem(.separator())
+        }
+        #endif
         view.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         view.addItem(withTitle: "缩放", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
         view.addItem(withTitle: "进入全屏", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "")
@@ -201,6 +215,7 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         catch { let alert = NSAlert(error: error); alert.beginSheetModal(for: window) }
     }
     @objc private func settings() { action("settings") }
+    @objc private func showMacConsole() { action("macConsole") }
     @objc private func openProject() { action("openProject") }
     @objc private func newTab() { action("newTab") }
     @objc private func newTerminal() { action("newTerminal") }
@@ -398,6 +413,18 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         let origin = message.frameInfo.securityOrigin
         guard message.frameInfo.isMainFrame, origin.protocol == "http", origin.host == "localhost", origin.port == expectedPort, let body = message.body as? [String:Any], let action = body["action"] as? String else { replyHandler(nil,"请求来源无效"); return }
         switch action {
+        case "macConsoleAvailability":
+            consoleMenu?.isHidden = body["available"] as? Bool != true
+            replyHandler(true, nil)
+        case "macConsole":
+            guard consoleMenu?.isHidden == false, !controllerNeedsUpdate, !consoleOpening else {
+                replyHandler(nil, "客机控制台暂不可用，请确认本机环境正在运行"); return
+            }
+            consoleOpening = true
+            fileCommand(["open-macos-console"], seconds: 8) { result, error in
+                self.consoleOpening = false
+                replyHandler(result, error)
+            }
         case "remoteInput":
             replyHandler(nativeInput.handle(body), nil)
         case "accountDevice":
@@ -436,11 +463,11 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         case "appReference":
             let path: String
             switch body["kind"] as? String {
-            case "source": path = "commits/main"
+            case "source": path = "branches"
             case "releases": path = "releases"
             default: replyHandler(nil,"未知的项目页面"); return
             }
-            let opened = NSWorkspace.shared.open(URL(string: "https://github.com/Lee-xeo/Claude-Cage/" + path)!)
+            let opened = NSWorkspace.shared.open(URL(string: "https://github.com/AceMetric/Claude-Cage-macOS/" + path)!)
             replyHandler(opened ? true : nil, opened ? nil : "无法打开项目页面，请检查默认浏览器")
         case "appUpdate":
             guard let operation = body["operation"] as? String, ["status", "check", "install", "cancel"].contains(operation) else { replyHandler(nil,"更新操作无效"); return }

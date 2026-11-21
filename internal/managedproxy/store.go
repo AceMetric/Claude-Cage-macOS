@@ -48,6 +48,7 @@ type Store struct {
 	Auth         string                       `json:"auth"`
 	Revision     string                       `json:"revision"`
 	Selected     string                       `json:"selected"`
+	GuestDNS     string                       `json:"core_dns_url,omitempty"`
 	Chain        []string                     `json:"chain,omitempty"`
 	Sources      []Source                     `json:"sources"`
 	ExitPolicies map[string]exitpolicy.Policy `json:"exit_policies,omitempty"`
@@ -267,6 +268,14 @@ func (s Store) Route() ([]string, error) {
 	return reversed, nil
 }
 
+// CoreDNS preserves the resolver used by existing stores without a saved DNS field.
+func (s Store) CoreDNS() string {
+	if s.GuestDNS != "" {
+		return s.GuestDNS
+	}
+	return "https://1.1.1.1/dns-query"
+}
+
 func (s Store) Runtime(profile string) ([]byte, error) {
 	if _, err := s.Route(); err != nil {
 		return nil, err
@@ -300,7 +309,7 @@ func (s Store) Runtime(profile string) ([]byte, error) {
 	}
 	// Infrastructure DNS bootstraps only the core's server domains. Guest DNS
 	// remains behind Cage Egress, and there is no host-system resolver fallback.
-	dns := map[string]any{"enable": true, "ipv6": false, "use-hosts": false, "use-system-hosts": false, "default-nameserver": BootstrapDNSURLs(), "proxy-server-nameserver": BootstrapDNSURLs(), "nameserver": []string{"https://1.1.1.1/dns-query#" + Group}}
+	dns := map[string]any{"enable": true, "ipv6": false, "use-hosts": false, "use-system-hosts": false, "default-nameserver": BootstrapDNSURLs(), "proxy-server-nameserver": BootstrapDNSURLs(), "nameserver": []string{s.CoreDNS() + "#" + Group}}
 	config := map[string]any{"mixed-port": s.Port, "bind-address": "127.0.0.1", "allow-lan": false, "authentication": []string{"cage:" + s.Auth}, "skip-auth-prefixes": []string{}, "mode": "rule", "ipv6": false, "log-level": "warning", "find-process-mode": "off", "external-controller-unix": Socket(profile), "tun": map[string]any{"enable": false}, "dns": dns, "geo-auto-update": false, "profile": map[string]any{"store-selected": false}, "proxies": proxies, "proxy-groups": []any{map[string]any{"name": Group, "type": "select", "proxies": []string{s.Selected}}}, "rules": []string{"MATCH," + Group}}
 	// Measure a request on the established connection rather than folding
 	// protocol and TLS setup into the node's displayed HTTP latency.

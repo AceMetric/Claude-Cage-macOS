@@ -18,6 +18,7 @@ import (
 	"github.com/sylvinus/agent-vm/internal/cage"
 	"github.com/sylvinus/agent-vm/internal/guestos"
 	"github.com/sylvinus/agent-vm/internal/host"
+	"github.com/sylvinus/agent-vm/internal/vm"
 )
 
 // Only the trusted local workbench can operate the native Mac. Each route
@@ -215,7 +216,7 @@ func (s *Server) macOSLifecycleCommand(action string) error {
 	ctx, cancel := context.WithTimeout(s.operationContext(), 5*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, s.exe, "guest-os", "macos", action)
-	cmd.Env = append(os.Environ(), cage.ConfigEnv+"="+s.configPath)
+	cmd.Env = append(vm.ChildEnv(), cage.ConfigEnv+"="+s.configPath)
 	job := s.jobs.execution()
 	cmd.Stdout, cmd.Stderr = job, job
 	if err := cmd.Run(); err != nil {

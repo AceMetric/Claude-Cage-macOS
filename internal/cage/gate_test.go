@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -14,6 +16,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/sylvinus/agent-vm/internal/guestprofile"
+	"github.com/sylvinus/agent-vm/internal/managedproxy"
 )
 
 func fixtureSafetyReport(g *EgressGate) SafetyReport {
@@ -326,5 +331,173 @@ func TestGateControlAuthenticationAndConfigInvalidation(t *testing.T) {
 	}
 	if g.Status().Mode != GateClosed {
 		t.Fatal("changed configuration retained network authorization")
+	}
+}
+
+func TestStatusCommitsExpiryAndClosesIdleConnections(t *testing.T) {
+	g, err := NewEgressGate(DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.BeginCheck(); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Grant(fixtureSafetyReport(g)); err != nil {
+		t.Fatal(err)
+	}
+	before := g.Status()
+	local, remote := net.Pipe()
+	defer remote.Close()
+	if _, err := g.track(local, before.Epoch); err != nil {
+		t.Fatal(err)
+	}
+
+	// Model a wall clock that has moved past the lease while the monotonic
+	// timer has not fired. Status must actually revoke the tracked socket.
+	g.mu.Lock()
+	g.state.Until = time.Now().Add(-time.Second).Round(0)
+	g.mu.Unlock()
+	closed := g.Status()
+	if closed.Mode != GateClosed || closed.Reason != GateReasonExpired || closed.Epoch != before.Epoch+1 ||
+		closed.Connections != 0 || g.Status().Epoch != closed.Epoch {
+		t.Fatalf("lease expiry was not applied exactly once: %+v", closed)
+	}
+	_ = remote.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := remote.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("expired lease left an idle socket alive: %v", err)
+	}
+}
+
+func TestObservedGateCannotOverwriteNewerAuthorization(t *testing.T) {
+	dir := t.TempDir()
+	p, err := managedproxy.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Import("qa", "", []byte(`proxies: [{name: qa, type: socks5, server: 127.0.0.1, port: 1}]`), "qa", 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	p.Selected, p.Revision = p.Sources[0].Nodes[0].ID, "fixture"
+	if err := p.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	cfg := DefaultConfig()
+	cfg.ProxyURL, cfg.ProxyRevision = p.Endpoint(), p.Revision
+	g, err := NewEgressGate(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(dir, "config.json")
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(configPath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	stop, err := StartGateControl(configPath, dir, g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	client, err := OpenGateClient(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = g.BeginCheck(); err != nil {
+		t.Fatal(err)
+	}
+	if err = g.Grant(fixtureSafetyReport(g)); err != nil {
+		t.Fatal(err)
+	}
+	before := g.Status()
+	// Ensure renewal has a distinct wall deadline even on coarse clocks.
+	for !time.Now().Add(GateLease).After(before.Until) {
+		time.Sleep(time.Millisecond)
+	}
+	newer, err := client.RenewObserved(t.Context(), before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = client.CloseObserved(t.Context(), before, "late probe"); !errors.Is(err, ErrGateChanged) {
+		t.Fatal(err)
+	}
+	if !g.Status().Until.Equal(newer.Until) || g.Status().Mode != GateOpen {
+		t.Fatal("late probe revoked a newer lease")
+	}
+	g.Close("manual pause")
+	if _, err = client.RenewObserved(t.Context(), newer); !errors.Is(err, ErrGateChanged) {
+		t.Fatal(err)
+	}
+	if g.Status().Reason != "manual pause" {
+		t.Fatal("late renewal changed manual pause")
+	}
+
+	paused := g.Status()
+	g.Close("guest restarted")
+	restarted := g.Status()
+	if _, err = client.BeginCheckObserved(t.Context(), paused); !errors.Is(err, ErrGateChanged) || g.Status().Epoch != restarted.Epoch {
+		t.Fatalf("a delayed recovery replaced the newer closure: %v", err)
+	}
+	oldCheck, err := client.BeginCheckObserved(t.Context(), restarted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newCheck, err := client.BeginCheck(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = client.SetCheckFault(t.Context(), oldCheck, true); !errors.Is(err, ErrGateChanged) {
+		t.Fatalf("superseded check injected a fault: %v", err)
+	}
+	if _, err = client.CloseCheck(t.Context(), oldCheck, "late check cleanup"); !errors.Is(err, ErrGateChanged) {
+		t.Fatalf("superseded check closed its replacement: %v", err)
+	}
+	faulted, err := client.SetCheckFault(t.Context(), newCheck, true)
+	if err != nil || !faulted.Fault || faulted.Epoch <= newCheck.Epoch || faulted.CheckID != newCheck.CheckID {
+		t.Fatalf("current check could not enter its fault phase: %v", err)
+	}
+	// The caller can lose the fault reply. Cleanup still owns the same
+	// check even though the epoch has advanced.
+	closed, err := client.CloseCheck(t.Context(), newCheck, "current check failed")
+	if err != nil || closed.Mode != GateClosed || closed.Fault || closed.Reason != "current check failed" {
+		t.Fatalf("current check could not clear its fault and close: %v", err)
+	}
+	if err := g.BeginCheck(); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Grant(fixtureSafetyReport(g)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = client.CloseCheck(t.Context(), newCheck, "late check cleanup"); !errors.Is(err, ErrGateChanged) || g.Status().Mode != GateOpen {
+		t.Fatalf("late check cleanup affected an open replacement lease: %v", err)
+	}
+}
+
+func TestSyncProxyRevisionComparesGuestProfileValues(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.ProxyRevision = "before"
+	cfg.GuestProfile = &guestprofile.Profile{Version: 1}
+	g, err := NewEgressGate(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := cfg
+	next.ProxyRevision = "after"
+	copy := *cfg.GuestProfile
+	next.GuestProfile = &copy
+	if err = g.SyncProxyRevision(next); err != nil {
+		t.Fatal(err)
+	}
+	synced := g.Status()
+	if err = g.SyncProxyRevision(next); err != nil || g.Status().Epoch != synced.Epoch {
+		t.Fatalf("idempotent sync advanced epoch: %v", err)
+	}
+	changed := *next.GuestProfile
+	changed.DisplayWidth = 1920
+	next.GuestProfile = &changed
+	next.ProxyRevision = "rejected"
+	if err = g.SyncProxyRevision(next); err == nil || g.Status().Configuration != synced.Configuration {
+		t.Fatal("new guest startup settings changed the running configuration")
 	}
 }

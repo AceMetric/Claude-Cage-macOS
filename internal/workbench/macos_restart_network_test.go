@@ -2,6 +2,7 @@ package workbench
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -16,6 +17,48 @@ import (
 	"github.com/sylvinus/agent-vm/internal/managedproxy"
 	"golang.org/x/crypto/ssh"
 )
+
+func TestMacOSRecoveryCannotBeginAfterAttachmentChangedTheClosure(t *testing.T) {
+	var activeGate atomic.Pointer[cage.EgressGate]
+	s := newMacWorkspaceGuest(t, func(ch ssh.Channel, cmd string) (uint32, bool) {
+		if !strings.Contains(cmd, "kern.bootsessionuuid") {
+			return 0, false
+		}
+		// The recovery has passed admission when its attachment reads the
+		// boot identity. Simulate a new closure arriving during that I/O.
+		activeGate.Load().Close(cage.GateReasonGuestReboot)
+		_, _ = fmt.Fprintln(ch, "6b8fd124-e408-4fd3-ab98-8c589b9f0151")
+		return 0, true
+	}).s
+	cfg, err := loadConfig(s.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ExitPolicy = cage.ExitPolicy{Mode: "dynamic", Scope: "country", CountryCode: "JP"}
+	if err := writePrivate(s.configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	gate, err := cage.NewEgressGate(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeGate.Store(gate)
+	stop, err := cage.StartGateControl(s.configPath, s.instanceDir(), gate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	gate.Close(cage.GateReasonUplink)
+	original := gate.Status()
+	s.scheduleNetworkRecovery(original)
+
+	err = s.runNetworkRecovery(s.recovery, func(check *recoveryCheck) error { return s.checkSafety(false, check) })
+	state := gate.Status()
+	if !errors.Is(err, cage.ErrGateChanged) || state.Mode != cage.GateClosed || state.Epoch != original.Epoch+1 ||
+		state.Reason != cage.GateReasonGuestReboot || s.recovery.RunID != "" {
+		t.Fatalf("old recovery changed the new closure: error=%v state=%+v recovery=%+v", err, state, s.recovery)
+	}
+}
 
 func TestMacOSLocaleKeepsSecondaryLanguages(t *testing.T) {
 	if runtime.GOOS != "darwin" {
@@ -89,7 +132,11 @@ func TestMacOSStartAndControllerReconnectRequireFreshNetworkCheck(t *testing.T) 
 		{"controller adopts unfinished setup", false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			g := newMacWorkspaceGuest(t, func(_ ssh.Channel, command string) (uint32, bool) {
+			g := newMacWorkspaceGuest(t, func(ch ssh.Channel, command string) (uint32, bool) {
+				if strings.Contains(command, "kern.bootsessionuuid") {
+					_, _ = fmt.Fprintln(ch, "6b8fd124-e408-4fd3-ab98-8c589b9f0151")
+					return 0, true
+				}
 				return 0, strings.Contains(command, "uname -s")
 			})
 			s := g.s
@@ -172,5 +219,69 @@ func TestMacOSStartAndControllerReconnectRequireFreshNetworkCheck(t *testing.T) 
 				t.Fatalf("ready=%t mode=%s paused=%t generation=%d", s.ready, state.Mode, s.networkPaused, s.safety.pauseVersion)
 			}
 		})
+	}
+}
+
+func TestMacOSSSHReconnectKeepsLeaseButRebootRevokesIt(t *testing.T) {
+	var boot atomic.Int32
+	boot.Store(1)
+	g := newMacWorkspaceGuest(t, func(ch ssh.Channel, cmd string) (uint32, bool) {
+		if !strings.Contains(cmd, "kern.bootsessionuuid") {
+			return 0, false
+		}
+		if boot.Load() == 0 {
+			return 1, true
+		}
+		_, _ = fmt.Fprintf(ch, "6b8fd124-e408-4fd3-ab98-8c589b9f015%d\n", boot.Load())
+		return 0, true
+	})
+	s := g.s
+	cfg, err := loadConfig(s.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A real open lease already checked a saved exit baseline. Keep that
+	// baseline when reboot revokes the test report.
+	cfg.ExitPolicy = cage.ExitPolicy{Mode: "dynamic", Scope: "country", CountryCode: "JP"}
+	if err := writePrivate(s.configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	gate, err := cage.NewEgressGate(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop, err := cage.StartGateControl(s.configPath, s.instanceDir(), gate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	if err := gate.BeginCheck(); err != nil {
+		t.Fatal(err)
+	}
+	grantTestGate(t, gate)
+	before := gate.Status()
+	if err := s.attachMacOSGuest(); err != nil {
+		t.Fatal(err)
+	}
+	boot.Store(0)
+	if err := s.attachMacOSGuest(); err == nil || s.ready {
+		t.Fatal("lost SSH was treated as ready")
+	}
+	boot.Store(1)
+	if err := s.attachMacOSGuest(); err != nil {
+		t.Fatal(err)
+	}
+	if after := gate.Status(); after.Mode != cage.GateOpen || after.Epoch != before.Epoch || !after.Until.Equal(before.Until) ||
+		s.jobs.snapshot().Running || s.recovery.RunID != "" {
+		t.Fatal("same-boot reconnection disturbed the live lease")
+	}
+	boot.Store(2)
+	if err := s.attachMacOSGuest(); err != nil {
+		t.Fatal(err)
+	}
+	after := gate.Status()
+	if after.RunID != before.RunID || !s.ready || after.Mode != cage.GateClosed || after.Report != nil ||
+		after.Reason != cage.GateReasonGuestReboot || s.recovery.Epoch != after.Epoch || s.recovery.RunID != after.RunID {
+		t.Fatalf("real reboot did not invalidate the old lease and schedule one full check: %+v", after)
 	}
 }

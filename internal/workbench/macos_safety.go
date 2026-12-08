@@ -244,15 +244,51 @@ func (s *Server) macOSBrowserObservation(ctx context.Context, cfg cage.Config, n
 	return observation, nil
 }
 
+type macOSBrowserSettings uint8
+
+const (
+	macOSBrowserUnverified macOSBrowserSettings = iota
+	macOSBrowserUnchanged
+	macOSBrowserReconnect
+	macOSBrowserChanged
+)
+
 // A full safety check samples the live Chrome page. Between checks, the
 // monitor verifies that the sampled process, active profile, and its language
 // and timezone settings still match without opening a tab in the user's window.
-func (s *Server) recheckMacOSBrowserSettings(ctx context.Context, cfg cage.Config) bool {
-	data, err := s.nativeBrowserClient().request(ctx, "POST", "/audit-recheck", map[string]string{"timezone": cfg.Timezone, "language": cfg.BrowserLanguage})
+func (s *Server) observeMacOSBrowserSettings(ctx context.Context, cfg cage.Config) macOSBrowserSettings {
+	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	client := s.nativeBrowserClient()
+	input := map[string]string{"timezone": cfg.Timezone, "language": cfg.BrowserLanguage}
+	data, err := client.request(ctx, "POST", "/audit-recheck", input)
+	if errors.Is(err, errBrowserRelayClosed) && ctx.Err() == nil {
+		// This request only reads settings. A full audit opens a new browser
+		// callback and must never be replayed when its outcome is unknown.
+		data, err = client.request(ctx, "POST", "/audit-recheck", input)
+	}
+	if err != nil {
+		var failure windowsBrowserFailure
+		if errors.As(err, &failure) {
+			switch failure.code {
+			case "login_active", "audit_busy":
+				return macOSBrowserReconnect
+			case "browser_recheck_needed":
+				return macOSBrowserChanged
+			}
+		}
+		if errors.Is(err, errBrowserRelayClosed) || errors.Is(err, context.DeadlineExceeded) {
+			return macOSBrowserReconnect
+		}
+		return macOSBrowserUnverified
+	}
 	var result struct {
 		Unchanged bool `json:"unchanged"`
 	}
-	return err == nil && json.Unmarshal(data, &result) == nil && result.Unchanged
+	if json.Unmarshal(data, &result) == nil && result.Unchanged {
+		return macOSBrowserUnchanged
+	}
+	return macOSBrowserUnverified
 }
 
 func macOSIPv6LinkVerified(v guestObservation, before, after cage.GateStatus) bool {
@@ -299,7 +335,11 @@ func (s *Server) checkMacOSNetwork() error {
 			return err
 		}
 		if state.Configuration != cfg.Fingerprint() {
-			return errors.New("网络设置已保存，请重启 macOS 客机，登录后重新检测")
+			state, err = client.SyncProxyRevision(s.operationContext())
+			if err != nil {
+				return err
+			}
+			s.publishGate(state)
 		}
 		// A native guest starts through its own lifecycle. Once its gate has
 		// loaded the new settings, reload the core with the same saved DoH.

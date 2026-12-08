@@ -30,11 +30,13 @@ type gateRecord struct {
 }
 
 type gateCommand struct {
-	Action   string        `json:"action"`
-	Fault    bool          `json:"fault,omitempty"`
-	Reason   string        `json:"reason,omitempty"`
-	Report   *SafetyReport `json:"report,omitempty"`
-	ReportID string        `json:"report_id,omitempty"`
+	Action      string           `json:"action"`
+	Fault       bool             `json:"fault,omitempty"`
+	Reason      string           `json:"reason,omitempty"`
+	Report      *SafetyReport    `json:"report,omitempty"`
+	Observation *gateObservation `json:"observation,omitempty"`
+	ReportID    string           `json:"report_id,omitempty"`
+	CheckID     string           `json:"check_id,omitempty"`
 }
 
 // StartGateControl publishes an authenticated Unix endpoint in host-private
@@ -93,6 +95,16 @@ func StartGateControl(configPath, instanceDir string, gate *EgressGate) (func(),
 		return nil, err
 	}
 	server := &http.Server{ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 5 * time.Second, MaxHeaderBytes: 8192}
+	// Read config and commit a revision under the same lock as the poller.
+	// Otherwise a poll started before a sync can revoke the new generation.
+	var configMu sync.Mutex
+	loadManaged := func() (Config, error) {
+		cfg, err := Load(configPath)
+		if err == nil {
+			err = cfg.RequireManagedProxy(filepath.Dir(configPath))
+		}
+		return cfg, err
+	}
 	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Type", "application/json")
@@ -118,33 +130,38 @@ func StartGateControl(configPath, instanceDir string, gate *EgressGate) (func(),
 				// Keep the wire/storage limit without splitting a UTF-8 character.
 				command.Reason = gateCloseReason(command.Reason)
 			}
-			if command.Action == "check" || command.Action == "grant" || command.Action == "renew" || command.Action == "proxy-revision" {
-				cfg, e := Load(configPath)
-				if e == nil {
-					e = cfg.RequireManagedProxy(filepath.Dir(configPath))
+			configMu.Lock()
+			defer configMu.Unlock()
+			var cfg Config
+			switch command.Action {
+			case "check", "grant", "renew", "proxy-revision":
+				var err error
+				cfg, err = loadManaged()
+				if command.Action == "check" && command.Observation != nil && (err != nil || !gate.matchesConfig(cfg)) {
+					// The poller owns config revocation. A stale automatic
+					// check must not rewrite the current closure on error.
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
 				}
-				if e != nil {
+				if err != nil {
 					gate.Close("代理节点未应用，外网保持关闭")
 					w.WriteHeader(409)
-					_ = json.NewEncoder(w).Encode(map[string]string{"error": e.Error()})
+					_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+					return
+				}
+				if command.Action != "proxy-revision" && !gate.matchesConfig(cfg) {
+					gate.Close("配置已变更或无法读取，请应用设置并重新检测")
+					w.WriteHeader(409)
 					return
 				}
 			}
 			switch command.Action {
 			case "proxy-revision":
-				cfg, e := Load(configPath)
-				if e != nil {
-					operationError = e
-				} else {
-					operationError = gate.SyncProxyRevision(cfg)
-					if operationError == nil {
-						operationError = cfg.RecordRunningAt(instanceDir)
-					}
-				}
+				operationError = gate.syncProxyRevision(cfg, func() error { return cfg.RecordRunningAt(instanceDir) })
 			case "check":
-				operationError = gate.BeginCheck()
+				operationError = gate.beginCheck(r.Context(), command.Observation)
 			case "fault":
-				operationError = gate.SetFault(command.Fault)
+				operationError = gate.setFault(r.Context(), command.CheckID, command.Fault)
 			case "grant":
 				if command.Report == nil {
 					operationError = errors.New("检测报告缺失")
@@ -152,9 +169,23 @@ func StartGateControl(configPath, instanceDir string, gate *EgressGate) (func(),
 					operationError = gate.Grant(*command.Report)
 				}
 			case "renew":
-				operationError = gate.Renew(command.ReportID)
+				if command.Observation != nil {
+					operationError = gate.updateObserved(r.Context(), *command.Observation, command.ReportID, "")
+				} else {
+					operationError = gate.Renew(command.ReportID)
+				}
 			case "close":
-				gate.Close(command.Reason)
+				if command.CheckID != "" {
+					operationError = gate.closeCheck(r.Context(), command.CheckID, command.Reason)
+				} else if command.Observation != nil {
+					if command.Reason == "" {
+						w.WriteHeader(400)
+						return
+					}
+					operationError = gate.updateObserved(r.Context(), *command.Observation, "", command.Reason)
+				} else {
+					gate.Close(command.Reason)
+				}
 			default:
 				w.WriteHeader(400)
 				return
@@ -164,6 +195,14 @@ func StartGateControl(configPath, instanceDir string, gate *EgressGate) (func(),
 			return
 		}
 		if operationError != nil {
+			switch {
+			case errors.Is(operationError, ErrGateChanged):
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			case errors.Is(operationError, ErrGateConfigRequiresApply):
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				return
+			}
 			w.WriteHeader(409)
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": operationError.Error()})
 			return
@@ -184,13 +223,13 @@ func StartGateControl(configPath, instanceDir string, gate *EgressGate) (func(),
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				cfg, err := Load(configPath)
-				if err == nil {
-					err = cfg.RequireManagedProxy(filepath.Dir(configPath))
+				configMu.Lock()
+				_ = gate.Status() // Also enforce the wall-clock deadline after host sleep.
+				cfg, err := loadManaged()
+				if err != nil || !gate.matchesConfig(cfg) {
+					gate.Close("配置已变更或无法读取，请应用设置并重新检测")
 				}
-				if err != nil || cfg.Fingerprint() != gate.Status().Configuration {
-					gate.Close("配置已变更或无法读取，请重启环境并重新检测")
-				}
+				configMu.Unlock()
 			}
 		}
 	}()
@@ -245,6 +284,12 @@ func (c *GateClient) request(ctx context.Context, command *gateCommand) (GateSta
 		return state, errors.New("无法连接 VM 外网络门槛控制器")
 	}
 	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusPreconditionFailed:
+		return state, ErrGateChanged
+	case http.StatusUnprocessableEntity:
+		return state, ErrGateConfigRequiresApply
+	}
 	if resp.StatusCode != 200 {
 		var message struct {
 			Error string `json:"error"`
@@ -264,6 +309,12 @@ func (c *GateClient) request(ctx context.Context, command *gateCommand) (GateSta
 func (c *GateClient) Status(ctx context.Context) (GateStatus, error) { return c.request(ctx, nil) }
 func (c *GateClient) BeginCheck(ctx context.Context) (GateStatus, error) {
 	return c.request(ctx, &gateCommand{Action: "check"})
+}
+func (c *GateClient) BeginCheckObserved(ctx context.Context, state GateStatus) (GateStatus, error) {
+	if state.RunID != c.record.RunID || state.Mode != GateClosed {
+		return GateStatus{}, ErrGateChanged
+	}
+	return c.request(ctx, &gateCommand{Action: "check", Observation: &gateObservation{Epoch: state.Epoch, Mode: state.Mode}})
 }
 func (c *GateClient) SetFault(ctx context.Context, fault bool) (GateStatus, error) {
 	return c.request(ctx, &gateCommand{Action: "fault", Fault: fault})
@@ -289,4 +340,32 @@ func (c *GateClient) Close(ctx context.Context, reason string) (GateStatus, erro
 }
 func (c *GateClient) SyncProxyRevision(ctx context.Context) (GateStatus, error) {
 	return c.request(ctx, &gateCommand{Action: "proxy-revision"})
+}
+
+func (c *GateClient) RenewObserved(ctx context.Context, state GateStatus) (GateStatus, error) {
+	if state.Report == nil || state.RunID != c.record.RunID {
+		return GateStatus{}, ErrGateChanged
+	}
+	return c.request(ctx, &gateCommand{Action: "renew", ReportID: state.Report.ID, Observation: &gateObservation{state.Epoch, state.Mode, state.Until}})
+}
+
+func (c *GateClient) CloseObserved(ctx context.Context, state GateStatus, reason string) (GateStatus, error) {
+	if state.RunID != c.record.RunID {
+		return GateStatus{}, ErrGateChanged
+	}
+	return c.request(ctx, &gateCommand{Action: "close", Reason: gateCloseReason(reason), Observation: &gateObservation{state.Epoch, state.Mode, state.Until}})
+}
+
+func (c *GateClient) SetCheckFault(ctx context.Context, state GateStatus, fault bool) (GateStatus, error) {
+	if state.RunID != c.record.RunID || state.Mode != GateChecking || state.CheckID == "" {
+		return GateStatus{}, ErrGateChanged
+	}
+	return c.request(ctx, &gateCommand{Action: "fault", Fault: fault, CheckID: state.CheckID})
+}
+
+func (c *GateClient) CloseCheck(ctx context.Context, state GateStatus, reason string) (GateStatus, error) {
+	if state.RunID != c.record.RunID || state.Mode != GateChecking || state.CheckID == "" {
+		return GateStatus{}, ErrGateChanged
+	}
+	return c.request(ctx, &gateCommand{Action: "close", Reason: gateCloseReason(reason), CheckID: state.CheckID})
 }

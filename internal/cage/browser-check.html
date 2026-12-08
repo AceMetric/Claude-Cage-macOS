@@ -20,8 +20,9 @@
     if (location.origin !== "http://198.18.0.254") return;
     try {
       const response = await fetch("/egress", {credentials: "omit", cache: "no-store", signal: AbortSignal.timeout(14000)});
-      const {ip} = await response.json();
+      const {ip, reason} = await response.json();
       result.network = {status: response.status, ip};
+      if (response.status === 503 && ["canceled", "timeout", "eof", "reset", "service_5xx", "proxy_unavailable", "tls_certificate", "invalid_response", "temporary_failure"].includes(reason)) result.network.reason = reason;
     } catch { result.network = {status: 0}; }
   }
   report.searchParams.set("result", JSON.stringify(result));

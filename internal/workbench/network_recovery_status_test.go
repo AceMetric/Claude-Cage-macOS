@@ -11,7 +11,7 @@ import (
 
 func TestFailedNetworkRecoveryShowsLatestCheckReason(t *testing.T) {
 	s, _ := failedMonitoringServer(t)
-	err := s.runNetworkRecovery(s.recovery, func() error {
+	err := s.runNetworkRecovery(s.recovery, func(*recoveryCheck) error {
 		return errors.New("出口采样不完整：浏览器没有收到检测结果")
 	})
 	message := s.currentNetworkErrorLocked()

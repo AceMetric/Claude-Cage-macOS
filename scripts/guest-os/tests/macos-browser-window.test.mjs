@@ -45,6 +45,7 @@ test("native login focuses the workbench once for each subscriber without exposi
   }
   assert.equal(f.calls.filter(c => c.action === "status").length, statusCalls);
   await assert.rejects(f.dispatch(post("/audit", { timezone: "UTC", network: true })), { code: "login_active" });
+  await assert.rejects(f.dispatch(post("/audit-recheck", { timezone: "UTC", language: "fr" })), { code: "login_active" });
   assert.ok((await f.dispatch(get("/events", { after: previous.sequence }))).state.focus);
   await f.dispatch(post("/login-finish", { login: token }));
   assert.equal((await f.dispatch(get("/tabs"))).tabs[0].login, false);

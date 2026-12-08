@@ -46,6 +46,15 @@ func TestWindowsBrowserRelayHelper(t *testing.T) {
 		}
 		var result any = map[string]any{"ok": true}
 		switch request.Path {
+		case "/audit-recheck":
+			switch code := os.Getenv("CAGE_BROWSER_AUDIT_RECHECK_FIXTURE"); code {
+			case "unchanged":
+				result = map[string]any{"unchanged": true}
+			case "incomplete":
+				result = map[string]any{"unchanged": false}
+			default:
+				result = map[string]any{"error": code, "code": code}
+			}
 		case "/frame":
 			if code := os.Getenv("CAGE_BROWSER_FRAME_FAILURE"); code != "" {
 				result = map[string]any{"error": code, "code": code}

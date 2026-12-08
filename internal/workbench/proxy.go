@@ -1,10 +1,13 @@
 package workbench
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -253,9 +256,17 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 				return err
 			}
 		}
+		beforeRefresh := p
+		// Import replaces a Source in place; snapshot the slice header and
+		// elements so the comparison retains the applied route definitions.
+		beforeRefresh.Sources = slices.Clone(p.Sources)
 		if err = p.Import(in.Name, in.URL, data, in.ID, in.Interval, usage); err != nil {
 			s.proxySourceFailure(in.ID, err)
 			return err
+		}
+		if action == "refresh" && cfg.ProxyRevision != "" && cfg.ProxyRevision == p.Revision && cfg.ProxyURL == p.Endpoint() &&
+			sameAppliedProxyRoute(beforeRefresh, p) {
+			return p.Save(s.profile)
 		}
 		candidate := p
 		if candidate.Selected == "" {
@@ -285,6 +296,31 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 		return s.applyProxy(p, cfg, resumeVersion, false)
 	}
 	return p.Save(s.profile)
+}
+
+// Use the resolved route, including legacy implicit hops. Changes to usage,
+// refresh timestamps or unrelated nodes must not rotate the running revision.
+func sameAppliedProxyRoute(a, b managedproxy.Store) bool {
+	route, err := a.Route()
+	updated, updateErr := b.Route()
+	if err != nil || updateErr != nil || len(route) == 0 || !slices.Equal(route, updated) {
+		return false
+	}
+	for _, id := range route {
+		old, oldOK := a.Find(id)
+		next, nextOK := b.Find(id)
+		if !oldOK || !nextOK {
+			return false
+		}
+		// Store loading decodes JSON numbers as floats, while a fresh YAML
+		// import can use ints. Compare the persisted representation.
+		oldConfig, oldErr := json.Marshal(old.Config)
+		nextConfig, nextErr := json.Marshal(next.Config)
+		if oldErr != nil || nextErr != nil || !bytes.Equal(oldConfig, nextConfig) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) proxySourceFailure(id string, failure error) {

@@ -505,18 +505,38 @@ func (a *HostAgent) Run(ctx context.Context) error {
 	}
 
 	if a.driver.Info(ctx).Features.CanRunGUI {
+		if display := a.instConfig.Video.Display; display != nil && *display == "offscreen" {
+			return runOffscreenGUI(ctx, a.driver.RunGUI, func(viewClosed <-chan struct{}) error {
+				return a.startRoutinesAndWait(ctx, errCh, viewClosed)
+			})
+		}
 		go func() {
-			err = a.startRoutinesAndWait(ctx, errCh)
-			if err != nil {
+			if err := a.startRoutinesAndWait(ctx, errCh, nil); err != nil {
 				logrus.Error(err)
 			}
 		}()
 		return a.driver.RunGUI(ctx)
 	}
-	return a.startRoutinesAndWait(ctx, errCh)
+	return a.startRoutinesAndWait(ctx, errCh, nil)
 }
 
-func (a *HostAgent) startRoutinesAndWait(ctx context.Context, errCh <-chan error) error {
+func runOffscreenGUI(ctx context.Context, runView func(context.Context) error, runHost func(<-chan struct{}) error) error {
+	viewCtx, cancelView := context.WithCancel(ctx)
+	defer cancelView()
+	viewClosed := make(chan struct{})
+	hostResult := make(chan error, 1)
+	go func() {
+		hostResult <- runHost(viewClosed)
+		// AppKit must keep servicing the bridge until the VZ driver finishes
+		// shutting down. Returning early can lose Lima's final exit event.
+		cancelView()
+	}()
+	viewErr := runView(viewCtx)
+	close(viewClosed)
+	return errors.Join(viewErr, <-hostResult)
+}
+
+func (a *HostAgent) startRoutinesAndWait(ctx context.Context, errCh <-chan error, viewClosed <-chan struct{}) error {
 	stBase := events.Status{
 		SSHLocalPort: a.sshLocalPort,
 	}
@@ -532,12 +552,14 @@ func (a *HostAgent) startRoutinesAndWait(ctx context.Context, errCh <-chan error
 		stRunning.Running = true
 		a.emitEvent(ctx, events.Event{Status: stRunning})
 	}()
-	// wait for either the driver to stop or a signal to shut down
+	// Wait for the driver, a shutdown signal, or an unexpected loss of the offscreen view.
 	select {
 	case driverErr := <-errCh:
 		logrus.Infof("Driver stopped due to error: %#q", driverErr)
 	case sig := <-a.signalCh:
 		logrus.Infof("Received %s, shutting down the host agent", osutil.SignalName(sig))
+	case <-viewClosed:
+		logrus.Info("Offscreen view closed, shutting down the host agent")
 	}
 	// close the host agent routines before cancelling the context
 	if closeErr := a.close(); closeErr != nil {

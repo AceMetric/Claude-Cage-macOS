@@ -34,6 +34,7 @@ type safetyState struct {
 	MacOSExitCandidate *macOSExitCandidate `json:"macos_exit_candidate,omitempty"`
 	pauseVersion       uint64
 	monitorError       string
+	retryingLease      bool
 	Gate               *cage.GateStatus   `json:"gate,omitempty"`
 	Report             *cage.SafetyReport `json:"report,omitempty"`
 	Error              string             `json:"error,omitempty"`
@@ -42,8 +43,9 @@ type safetyState struct {
 }
 
 type networkObservation struct {
-	Status int    `json:"status"`
-	IP     string `json:"ip"`
+	Reason cage.ExitProbeReason `json:"reason,omitempty"`
+	Status int                  `json:"status"`
+	IP     string               `json:"ip"`
 }
 type macIPv6Probe struct {
 	Name          string `json:"name,omitempty"`
@@ -115,10 +117,18 @@ func (s *Server) publishGate(state cage.GateStatus) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	old := s.safety.Gate
-	if old != nil && old.RunID == state.RunID && old.Epoch > state.Epoch {
+	if old != nil && old.RunID == state.RunID && (old.Epoch > state.Epoch ||
+		old.Epoch == state.Epoch && old.Mode == cage.GateOpen && old.Until.After(state.Until)) {
 		return
 	}
 	s.safety.Gate = &state
+	if state.Report == nil && (state.Reason == cage.GateReasonGuestReboot || state.Reason == cage.GateReasonProxyRevision) {
+		s.safety.Report = nil
+		s.safety.MacOSExitCandidate = nil
+	}
+	if state.Mode != cage.GateOpen || old == nil || old.Epoch != state.Epoch || old.RunID != state.RunID {
+		s.safety.retryingLease = false
+	}
 	if state.Mode == cage.GateOpen && state.Report != nil {
 		s.safety.Report = state.Report
 		// A repeated status poll of the old grant is not a new authorization.
@@ -141,6 +151,30 @@ func (s *Server) currentNetworkErrorLocked() string {
 		return reason + "；" + recovery
 	}
 	return reason
+}
+
+func (s *Server) macOSNetworkPhaseLocked() string {
+	if s.networkPaused {
+		return "paused"
+	}
+	gate := s.safety.Gate
+	if !s.ready || gate == nil {
+		return "reconnecting"
+	}
+	if gate.Mode == cage.GateOpen && time.Now().Before(gate.Until) {
+		if s.monitorCancel != nil || s.safety.retryingLease {
+			return "verifying_lease"
+		}
+		return ""
+	}
+	if strings.HasPrefix(gate.Reason, errSafetyPolicyMismatch.Error()) {
+		return "exit_mismatch"
+	}
+	if s.networkRecoveryMessageLocked(time.Now()) != "" || gate.Reason == cage.GateReasonUplink || gate.Reason == cage.GateReasonCore ||
+		gate.Reason == cage.GateReasonProxyRevision || gate.Reason == cage.GateReasonGuestReboot || gate.Reason == cage.GateReasonExpired {
+		return "recovering"
+	}
+	return ""
 }
 
 func (s *Server) networkErrorLocked() string {
@@ -359,7 +393,8 @@ func (s *Server) browserObservation(ctx context.Context, cfg cage.Config, networ
 func (s *Server) browserExitObservation(ctx context.Context, cfg cage.Config) (browserObservation, error) {
 	observation, err := s.browserObservation(ctx, cfg, true)
 	if err != nil || s.browserSettingsIssue(observation, cfg) != "" ||
-		(observation.Network.Status != 0 && observation.Network.Status != http.StatusServiceUnavailable) {
+		(observation.Network.Status != 0 && (observation.Network.Status != http.StatusServiceUnavailable ||
+			observation.Network.Reason != "" && !observation.Network.Reason.Transient())) {
 		return observation, err
 	}
 	_ = diagnostics.New(s.profile).Record("warn", "safety-probe", fmt.Sprintf("stage=browser retry=1 status=%d", observation.Network.Status))
@@ -643,7 +678,20 @@ func (s *Server) checkExitPolicy(ctx context.Context, cfg cage.Config, ip string
 	return state, message
 }
 
-func (s *Server) runSafetyCheck() (returned error) {
+var errSafetyPolicyMismatch = errors.New("出口不符合已保存的规则")
+
+type safetyPolicyMismatch struct{ reason string }
+
+func (e safetyPolicyMismatch) Error() string {
+	return errSafetyPolicyMismatch.Error() + "：" + e.reason
+}
+func (e safetyPolicyMismatch) Unwrap() error { return errSafetyPolicyMismatch }
+
+func (s *Server) runSafetyCheck() error {
+	return s.checkSafety(true, nil)
+}
+
+func (s *Server) checkSafety(allowExitBinding bool, recovery *recoveryCheck) (returned error) {
 	defer func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -659,9 +707,17 @@ func (s *Server) runSafetyCheck() (returned error) {
 	if err != nil {
 		return err
 	}
+	if recovery != nil && cfg.Fingerprint() != recovery.start.Configuration {
+		return cage.ErrGateChanged
+	}
 	if err = cfg.RequireManagedProxy(s.profile); err != nil {
-		_ = s.closeProxyGate(err.Error())
+		if recovery == nil {
+			_ = s.closeProxyGate(err.Error())
+		}
 		return err
+	}
+	if !allowExitBinding && cfg.ExitPolicy.NeedsBinding() {
+		return safetyPolicyMismatch{"请手动重新检测以建立出口规则基准"}
 	}
 	client, err := s.gateClient()
 	if err != nil {
@@ -677,7 +733,6 @@ func (s *Server) runSafetyCheck() (returned error) {
 	paused := s.networkPaused
 	if !paused {
 		s.checkCancel = cancel
-		s.safety.MacOSExitCandidate = nil
 	}
 	s.mu.Unlock()
 	if paused {
@@ -685,13 +740,24 @@ func (s *Server) runSafetyCheck() (returned error) {
 		return errors.New("外网已手动暂停；可重新检测以恢复联网")
 	}
 	defer func() { s.mu.Lock(); s.checkCancel = nil; s.mu.Unlock() }()
-	state, err := client.BeginCheck(ctx)
+	var state cage.GateStatus
+	if recovery == nil {
+		state, err = client.BeginCheck(ctx)
+	} else {
+		// Attachment may have revoked the old closure on a guest reboot.
+		// Let the gate compare and start in one operation after attachment.
+		state, err = client.BeginCheckObserved(ctx, recovery.start)
+	}
 	if err == nil {
 		s.publishGate(state)
+		s.mu.Lock()
+		s.safety.MacOSExitCandidate = nil
+		s.mu.Unlock()
 	}
 	s.safetyOp.Unlock()
 	if err != nil {
-		_, _ = client.Close(context.Background(), "检测未启动，外网保持关闭")
+		// A lost reply provides no identity to clean up. Any check that
+		// did start already restricts egress and has its own deadline.
 		return err
 	}
 	granted := false
@@ -706,9 +772,18 @@ func (s *Server) runSafetyCheck() (returned error) {
 			if returned != nil {
 				reason = returned.Error()
 			}
-			closed, e := client.Close(context.Background(), reason)
+			cleanup, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			closed, e := client.CloseCheck(cleanup, state, reason)
+			if errors.Is(e, cage.ErrGateChanged) {
+				returned = cage.ErrGateChanged
+				return // A newer check, grant or closure owns the displayed state.
+			}
 			if e == nil {
 				s.publishGate(closed)
+				if recovery != nil {
+					recovery.closed = closed
+				}
 			}
 		}
 		s.mu.Lock()
@@ -728,6 +803,9 @@ func (s *Server) runSafetyCheck() (returned error) {
 		cfg.ExitPolicy = cfg.ExitPolicy.BindMissing(loc.exitLocation())
 		observed := loc.exitLocation()
 		if result, message := cfg.ExitPolicy.Evaluate(loc.IP, &observed); result != cage.CheckPassed {
+			if result == cage.CheckFailed {
+				return safetyPolicyMismatch{message}
+			}
 			return errors.New(message)
 		}
 		if err := s.saveExitPolicyConfig(cfg); err != nil {
@@ -738,7 +816,11 @@ func (s *Server) runSafetyCheck() (returned error) {
 		s.safetyOp.Lock()
 		_, err = client.SyncProxyRevision(ctx)
 		if err == nil {
-			state, err = client.BeginCheck(ctx)
+			var next cage.GateStatus
+			next, err = client.BeginCheck(ctx)
+			if err == nil {
+				state = next
+			}
 		}
 		s.safetyOp.Unlock()
 		if err != nil {
@@ -1032,7 +1114,7 @@ func (s *Server) runSafetyCheck() (returned error) {
 		set("browser_settings", cage.CheckUnknown, browserErr.Error(), "停止并重启环境以加载最新浏览器组件，再重新检测")
 	}
 	s.setMessage("正在演练代理失败；现有代理进程保持运行…")
-	faultStart, err := client.SetFault(ctx, true)
+	faultStart, err := client.SetCheckFault(ctx, state, true)
 	if err != nil {
 		return err
 	}
@@ -1048,7 +1130,7 @@ func (s *Server) runSafetyCheck() (returned error) {
 	} else {
 		set("fail_closed", cage.CheckUnknown, "故障演练缺少终端、浏览器或 DNS 的失败记录", "修复检测通道或浏览器组件后重试；未知不等于已验证安全")
 	}
-	if _, err = client.SetFault(ctx, false); err != nil {
+	if _, err = client.SetCheckFault(ctx, state, false); err != nil {
 		return err
 	}
 	s.setMessage("正在核对静态 IP 或动态地区范围…")
@@ -1103,6 +1185,14 @@ func (s *Server) runSafetyCheck() (returned error) {
 	}
 	s.mu.Unlock()
 	if err = report.Authorizes(state.RunID, cfg.Fingerprint(), time.Now()); err != nil {
+		for _, check := range report.Checks {
+			if (check.ID == "egress_policy" || check.ID == "exit_consistency") && check.State == cage.CheckFailed {
+				return safetyPolicyMismatch{check.Evidence}
+			}
+		}
+		return err
+	}
+	if err = s.verifyMacOSBoot(ctx, state); err != nil {
 		return err
 	}
 	s.safetyOp.Lock()
@@ -1113,12 +1203,12 @@ func (s *Server) runSafetyCheck() (returned error) {
 	if paused || ctx.Err() != nil {
 		return errors.New("检测已取消，外网保持关闭")
 	}
-	state, err = client.Grant(ctx, report)
+	opened, err := client.Grant(ctx, report)
 	if err != nil {
 		return err
 	}
 	granted = true
-	s.publishGate(state)
+	s.publishGate(opened)
 	s.mu.Lock()
 	s.safety.VerifiedAt = time.Now()
 	s.mu.Unlock()
@@ -1141,10 +1231,33 @@ func (s *Server) monitorSafetyWithProbe(probe func(context.Context, cage.Config)
 		return
 	}
 	defer s.monitorSafetyOp.Unlock()
+	s.observeSafetyRound(probe)
+}
+
+// Start at most one macOS evidence round. The network scheduler continues
+// sampling the core and physical route while this round waits on guest I/O.
+func (s *Server) startNetworkSafetyObservation(probe func(context.Context, cage.Config) (string, error)) {
+	if !s.monitorSafetyOp.TryLock() {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing {
+		s.monitorSafetyOp.Unlock()
+		return
+	}
+	s.monitors.Go(func() {
+		defer s.monitorSafetyOp.Unlock()
+		s.observeSafetyRound(probe)
+	})
+}
+
+func (s *Server) observeSafetyRound(probe func(context.Context, cage.Config) (string, error)) {
 	timing := s.startMonitorTiming()
 	defer s.recordMonitorTiming("safety", timing)
 	s.mu.Lock()
 	ready, busy, last := s.ready, s.networkMonitorBlockedLocked(), s.safety.VerifiedAt
+	pauseVersion := s.safety.pauseVersion
 	paused, closing := s.networkPaused, s.closing
 	s.mu.Unlock()
 	switch {
@@ -1176,6 +1289,12 @@ func (s *Server) monitorSafetyWithProbe(probe func(context.Context, cage.Config)
 	}
 	ctx, cancel := context.WithTimeout(s.lifetimeContext(), 45*time.Second)
 	s.mu.Lock()
+	if s.networkMonitorBlockedLocked() || s.safety.pauseVersion != pauseVersion {
+		s.mu.Unlock()
+		cancel()
+		timing.result = "operation_cancelled"
+		return
+	}
 	s.monitorCancel = cancel
 	s.mu.Unlock()
 	defer func() { cancel(); s.mu.Lock(); s.monitorCancel = nil; s.mu.Unlock() }()
@@ -1196,17 +1315,16 @@ func (s *Server) monitorSafetyWithProbe(probe func(context.Context, cage.Config)
 		// A packet helper can reconnect before the next GUI status tick. Its
 		// gate stays closed until a fresh check, even though the helper never
 		// exited and the new receipt is already available.
-		recheckClosed := state.Reason == "检查或监测授权已到期" || s.windowsGuest != nil && state.Reason == windowsPacketDisconnectedReason
-		if state.Mode == cage.GateClosed && recheckClosed && state.Report != nil {
-			s.mu.Lock()
-			pending := s.recovery.RunID != ""
-			s.mu.Unlock()
-			if !pending {
-				s.scheduleNetworkRecovery(state)
-			}
+		recheckClosed := state.Reason == cage.GateReasonExpired ||
+			s.macosGuest != nil && (state.Reason == cage.GateReasonProxyRevision || state.Reason == cage.GateReasonGuestReboot) ||
+			s.windowsGuest != nil && state.Reason == windowsPacketDisconnectedReason
+		if recheckClosed {
+			s.scheduleNetworkRecovery(state)
 		}
 		return
 	}
+	ctx, leaseCancel := context.WithDeadline(ctx, state.Until)
+	defer leaseCancel()
 	var issue string
 	var recoverable bool
 	cfg, err := loadConfig(s.configPath)
@@ -1223,9 +1341,14 @@ func (s *Server) monitorSafetyWithProbe(probe func(context.Context, cage.Config)
 	if issue == "" {
 		ip, err = probe(ctx, cfg)
 		timing.stage("exit_ip")
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+			timing.result = "operation_cancelled"
+			return
+		}
 		if err != nil {
-			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil && s.deferTimedOutExitProbe(ctx, client, state) {
-				timing.result = "exit_timeout_retry"
+			reason := cage.ExitProbeFailure(err)
+			if reason.Transient() && s.deferTransientObservation(ctx, client, state, exitProbeRetryLabel(reason)) {
+				timing.result = "exit_probe_retry"
 				return
 			}
 			issue = "宿主出口采样失败，外网已暂停：" + diagnostics.Redact(usererror.Display("读取宿主出口", err, "请重新检测。").Error())
@@ -1235,6 +1358,9 @@ func (s *Server) monitorSafetyWithProbe(probe func(context.Context, cage.Config)
 			timing.stage("exit_policy")
 			if result != cage.CheckPassed {
 				issue = message
+				if result == cage.CheckFailed {
+					issue = safetyPolicyMismatch{message}.Error()
+				}
 				recoverable = result == cage.CheckUnknown
 			}
 		}
@@ -1242,6 +1368,10 @@ func (s *Server) monitorSafetyWithProbe(probe func(context.Context, cage.Config)
 	if issue == "" {
 		guest, e := s.guestObservation(ctx, map[string]any{"stage": "environment", "timezone": cfg.Timezone})
 		timing.stage("guest_settings")
+		if e != nil && s.macosGuest != nil && s.deferTransientObservation(ctx, client, state, "客机连接暂未返回观测") {
+			timing.result = "guest_reconnect"
+			return
+		}
 		if e != nil || !s.guestSettingsOK(guest, cfg) {
 			issue = "系统时区或语言的运行状态无法确认，请重新检测"
 			recoverable = e != nil
@@ -1249,9 +1379,18 @@ func (s *Server) monitorSafetyWithProbe(probe func(context.Context, cage.Config)
 	}
 	if issue == "" && s.macosGuest != nil {
 		timing.stage("browser_settings_inputs")
-		if !s.recheckMacOSBrowserSettings(ctx, cfg) {
+		switch s.observeMacOSBrowserSettings(ctx, cfg) {
+		case macOSBrowserReconnect:
+			if s.deferTransientObservation(ctx, client, state, "浏览器连接暂时未取得结果") {
+				timing.result = "browser_reconnect"
+				return
+			}
+			issue, recoverable = "浏览器连接暂时未取得结果，等待重新检查", true
+		case macOSBrowserChanged:
+			// Revoke the old browser evidence before queuing a new full check.
+			issue, recoverable = cage.GateReasonBrowserSettings, true
+		case macOSBrowserUnverified:
 			issue = "未能确认 Chrome 仍在使用检测过的进程和资料设置，请打开 Chrome 后重新检测"
-			recoverable = false
 		}
 	} else if issue == "" {
 		browser, e := s.browserObservation(ctx, cfg, false)
@@ -1263,6 +1402,18 @@ func (s *Server) monitorSafetyWithProbe(probe func(context.Context, cage.Config)
 			issue = "浏览器配置检查未通过：" + mismatch
 		}
 	}
+	if issue == "" && s.macosGuest != nil {
+		if err := s.verifyMacOSBoot(ctx, state); err != nil {
+			if errors.Is(err, errMacOSBootChanged) {
+				issue, recoverable = cage.GateReasonGuestReboot, true
+			} else if s.deferTransientObservation(ctx, client, state, "正在确认客机连接") {
+				timing.result = "guest_reconnect"
+				return
+			} else {
+				issue, recoverable = err.Error(), true
+			}
+		}
+	}
 	if issue != "" {
 		timing.result = "observation_failed"
 	}
@@ -1270,9 +1421,16 @@ func (s *Server) monitorSafetyWithProbe(probe func(context.Context, cage.Config)
 	timing.stage("finish_observation")
 }
 
-// Keep the already granted lease unchanged while retrying a timed-out exit
-// query. The gate's own timer still closes all connections at its deadline.
-func (s *Server) deferTimedOutExitProbe(ctx context.Context, client *cage.GateClient, observed cage.GateStatus) bool {
+// Leave VerifiedAt and the deadline untouched so the next tick retries in
+// about five seconds. The hostagent owns expiry even if monitoring is stalled.
+func exitProbeRetryLabel(reason cage.ExitProbeReason) string {
+	if reason == cage.ExitProbeTimeout {
+		return "出口采样暂时超时"
+	}
+	return "出口采样暂时未取得结果"
+}
+
+func (s *Server) deferTransientObservation(ctx context.Context, client *cage.GateClient, observed cage.GateStatus, stage string) bool {
 	s.safetyOp.Lock()
 	defer s.safetyOp.Unlock()
 	s.mu.Lock()
@@ -1289,11 +1447,12 @@ func (s *Server) deferTimedOutExitProbe(ctx context.Context, client *cage.GateCl
 	if err != nil {
 		return true // The existing gate expires independently if it is unreachable.
 	}
-	if current.RunID != observed.RunID || current.Epoch != observed.Epoch || current.Mode != cage.GateOpen {
+	if current.RunID != observed.RunID || current.Epoch != observed.Epoch || current.Mode != cage.GateOpen || !current.Until.Equal(observed.Until) {
 		return true // A newer transition owns this gate.
 	}
 	s.mu.Lock()
-	s.safety.monitorError = "出口检测暂时超时，正在重试；现有联网许可未延长"
+	s.safety.monitorError = stage + "，正在重试"
+	s.safety.retryingLease = true
 	s.mu.Unlock()
 	return true
 }
@@ -1313,7 +1472,7 @@ func (s *Server) finishSafetyObservation(ctx context.Context, client *cage.GateC
 	s.mu.Lock()
 	busy := s.networkMonitorBlockedLocked()
 	s.mu.Unlock()
-	if busy {
+	if busy || ctx.Err() != nil {
 		timing.result = "operation_cancelled"
 		return
 	} // A user operation cancelled this monitor; it owns the next transition.
@@ -1325,13 +1484,14 @@ func (s *Server) finishSafetyObservation(ctx context.Context, client *cage.GateC
 	timing.stage("configuration")
 	if issue != "" {
 		timing.result = "observation_failed"
-		closed, e := client.Close(context.Background(), issue)
+		closed, e := client.CloseObserved(ctx, state, issue)
 		timing.stage("gate_close")
-		if e == nil {
-			s.publishGate(closed)
-			if recoverable {
-				s.scheduleNetworkRecovery(closed)
-			}
+		if e != nil {
+			return
+		}
+		s.publishGate(closed)
+		if recoverable {
+			s.scheduleNetworkRecovery(closed)
 		}
 		s.mu.Lock()
 		s.safety.Error = issue
@@ -1340,19 +1500,12 @@ func (s *Server) finishSafetyObservation(ctx context.Context, client *cage.GateC
 		s.mu.Unlock()
 		return
 	}
-	renewed, err := client.Renew(ctx, state.Report.ID)
+	renewed, err := client.RenewObserved(ctx, state)
 	timing.stage("gate_renew")
 	if err != nil {
+		// The write may have succeeded before the reply was lost. A later
+		// observation reads the current lease, which expires independently.
 		timing.result = "renew_failed"
-		closed, e := client.Close(context.Background(), "运行监测未能续期，请重新检测")
-		timing.stage("gate_close")
-		if e == nil {
-			s.publishGate(closed)
-			s.scheduleNetworkRecovery(closed)
-		}
-		s.mu.Lock()
-		s.safety.Error = "运行监测未能续期，请重新检测"
-		s.mu.Unlock()
 		return
 	}
 	timing.result = "renewed"
@@ -1361,6 +1514,7 @@ func (s *Server) finishSafetyObservation(ctx context.Context, client *cage.GateC
 	s.safety.VerifiedAt = time.Now()
 	s.safety.Error = ""
 	s.safety.monitorError = ""
+	s.safety.retryingLease = false
 	s.exitProbeError = ""
 	s.safety.ExitIP = ip
 	s.mu.Unlock()

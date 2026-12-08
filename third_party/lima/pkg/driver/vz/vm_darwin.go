@@ -82,6 +82,8 @@ func startVM(ctx context.Context, inst *limatype.Instance, sshLocalPort int, onV
 				vmNetworkFiles[i].Close()
 			}
 		}()
+		var lastState vz.VirtualMachineState
+		seenState := false
 		for {
 			select {
 			case <-ctx.Done():
@@ -91,6 +93,12 @@ func startVM(ctx context.Context, inst *limatype.Instance, sshLocalPort int, onV
 					logrus.Errorf("Error while stopping the VM %#q", err)
 				}
 			case newState := <-machine.StateChangedNotify():
+				if *inst.Config.OS == limatype.DARWIN && (!seenState || newState != lastState) {
+					// Store runner identity alongside the framework callback.
+					// A guest boot can change while VZ remains in Running.
+					logrus.WithField("hostagent_pid", os.Getpid()).WithField("vz_state", newState.String()).Info("macOS VZ state changed")
+					lastState, seenState = newState, true
+				}
 				switch newState {
 				case vz.VirtualMachineStateRunning:
 					pidFile := filepath.Join(inst.Dir, filenames.PIDFile(*inst.Config.VMType))

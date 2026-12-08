@@ -20,6 +20,12 @@ type networkRecovery struct {
 	pressureLogged       bool
 }
 
+// A recovery begins from the observed closure and can retry from a closure
+// that it committed itself after a failed full check.
+type recoveryCheck struct {
+	start, closed cage.GateStatus
+}
+
 // Called with s.mu held. Reuse the ordinary network status text on every
 // platform; no independent timer or cached permission is introduced.
 func (s *Server) networkRecoveryMessageLocked(now time.Time) string {
@@ -54,20 +60,52 @@ func (s *Server) networkRecoveryMessageLocked(now time.Time) string {
 }
 
 func (s *Server) scheduleNetworkRecovery(state cage.GateStatus) {
+	if s.macosGuest != nil && state.Report == nil {
+		// Reboot and proxy synchronization can clear the report. Require an
+		// existing exit baseline before trying to recover from that state.
+		cfg, err := loadConfig(s.configPath)
+		if err != nil || cfg.Fingerprint() != state.Configuration || cfg.ExitPolicy.NeedsBinding() {
+			return
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.networkPaused || s.closing || state.Mode != cage.GateClosed || state.Report == nil {
+	if s.networkPaused || s.closing || state.Mode != cage.GateClosed || state.RunID == "" ||
+		state.Report == nil && !canRecoverWithoutReport(s.macosGuest != nil, state.Reason) {
 		return
 	}
-	s.recovery = networkRecovery{RunID: state.RunID, Configuration: state.Configuration, Epoch: state.Epoch, PauseVersion: s.safety.pauseVersion, Next: time.Now().Add(15 * time.Second)}
+	if current := s.safety.Gate; current != nil && current.RunID == state.RunID && current.Epoch > state.Epoch {
+		return
+	}
+	if recoveryMatches(s.recovery, state, state.Configuration, false, s.safety.pauseVersion) {
+		return
+	}
+	delay := 15 * time.Second
+	if s.macosGuest != nil {
+		// Leave most of the wake/reconnect budget for the full check.
+		delay = 3 * time.Second
+	}
+	s.recovery = networkRecovery{RunID: state.RunID, Configuration: state.Configuration, Epoch: state.Epoch, PauseVersion: s.safety.pauseVersion, Next: time.Now().Add(delay)}
 	diagnostics.Log("warn", "network", "temporary monitoring failure; full recheck scheduled: "+state.Reason)
+}
+
+// A rebind or guest reboot invalidates the prior report. A macOS uplink/core
+// closure can also supersede one of those closures before the path recovers.
+func canRecoverWithoutReport(macOS bool, reason string) bool {
+	switch reason {
+	case cage.GateReasonProxyRevision, cage.GateReasonGuestReboot:
+		return true
+	case cage.GateReasonUplink, cage.GateReasonCore, cage.GateReasonExpired:
+		return macOS
+	}
+	return false
 }
 
 func recoveryMatches(r networkRecovery, state cage.GateStatus, configuration string, paused bool, generation uint64) bool {
 	return r.RunID != "" && !paused && generation == r.PauseVersion && state.RunID == r.RunID && state.Configuration == r.Configuration && configuration == r.Configuration && state.Epoch == r.Epoch && state.Mode == cage.GateClosed
 }
 
-// Called with s.op held. Admission uses the ordinary job queue and never changes
+// Admission uses the ordinary job queue and never changes
 // saved network intent. The worker rechecks after acquiring s.op as well.
 func (s *Server) recoverNetwork() {
 	s.mu.Lock()
@@ -110,13 +148,15 @@ func (s *Server) recoverNetwork() {
 		}
 		return
 	}
-	_, _ = s.submitJob("network-recovery", func() error { return s.runNetworkRecovery(r, s.runSafetyCheck) })
+	_, _ = s.submitJob("network-recovery", func() error {
+		return s.runNetworkRecovery(r, func(check *recoveryCheck) error { return s.checkSafety(s.macosGuest == nil, check) })
+	})
 }
 
-func (s *Server) runNetworkRecovery(expected networkRecovery, recheck func() error) error {
+func (s *Server) runNetworkRecovery(expected networkRecovery, recheck func(*recoveryCheck) error) error {
 	s.mu.Lock()
 	stopped := s.closing || s.networkPaused || s.safety.pauseVersion != expected.PauseVersion
-	if stopped {
+	if stopped && s.recovery == expected {
 		s.recovery = networkRecovery{}
 	}
 	s.mu.Unlock()
@@ -125,21 +165,21 @@ func (s *Server) runNetworkRecovery(expected networkRecovery, recheck func() err
 	}
 	client, err := s.gateClient()
 	if err != nil {
-		return s.finishNetworkRecovery(expected, err)
+		return s.finishNetworkRecovery(expected, cage.GateStatus{}, err)
 	}
 	ctx, cancel := context.WithTimeout(s.operationContext(), 5*time.Second)
 	state, err := client.Status(ctx)
 	cancel()
 	if err != nil {
-		return s.finishNetworkRecovery(expected, err)
+		return s.finishNetworkRecovery(expected, cage.GateStatus{}, err)
 	}
 	cfg, err := loadConfig(s.configPath)
 	if err != nil {
-		return s.finishNetworkRecovery(expected, err)
+		return s.finishNetworkRecovery(expected, cage.GateStatus{}, err)
 	}
 	s.mu.Lock()
 	valid := !s.closing && s.recovery == expected && recoveryMatches(expected, state, cfg.Fingerprint(), s.networkPaused, s.safety.pauseVersion)
-	if !valid {
+	if !valid && s.recovery == expected {
 		s.recovery = networkRecovery{}
 	}
 	s.mu.Unlock()
@@ -150,13 +190,18 @@ func (s *Server) runNetworkRecovery(expected networkRecovery, recheck func() err
 		return err
 	}
 	s.setMessage("正在重新检查环境与出口，通过后自动恢复联网…")
-	err = recheck()
-	return s.finishNetworkRecovery(expected, err)
+	check := recoveryCheck{start: state}
+	err = recheck(&check)
+	return s.finishNetworkRecovery(expected, check.closed, err)
 }
 
-func (s *Server) finishNetworkRecovery(expected networkRecovery, err error) error {
-	// A failed full check changes the gate epoch. Keep that exact epoch for the
-	// next attempt, while preserving user/configuration changes as cancellation.
+func (s *Server) finishNetworkRecovery(expected networkRecovery, closed cage.GateStatus, err error) error {
+	// A failed full check advances the epoch only if its own cleanup closed
+	// the gate. A status read alone cannot establish ownership of a new closure.
+	epoch := expected.Epoch
+	if closed.Mode == cage.GateClosed && closed.RunID == expected.RunID && closed.Configuration == expected.Configuration {
+		epoch = closed.Epoch
+	}
 	var current cage.GateStatus
 	if err != nil {
 		if client, e := s.gateClient(); e == nil {
@@ -170,17 +215,17 @@ func (s *Server) finishNetworkRecovery(expected networkRecovery, err error) erro
 	if s.recovery != expected {
 		return err
 	}
-	if err == nil || s.closing || s.networkPaused || s.safety.pauseVersion != expected.PauseVersion || errors.Is(err, context.Canceled) {
+	if err == nil || errors.Is(err, errSafetyPolicyMismatch) || s.closing || s.networkPaused || s.safety.pauseVersion != expected.PauseVersion || errors.Is(err, context.Canceled) || errors.Is(err, cage.ErrGateChanged) {
 		s.recovery = networkRecovery{}
 		return err
 	}
 	if current.RunID != "" {
-		if current.RunID != expected.RunID || current.Configuration != expected.Configuration || current.Mode != cage.GateClosed {
+		if current.RunID != expected.RunID || current.Configuration != expected.Configuration || current.Mode != cage.GateClosed || current.Epoch != epoch {
 			s.recovery = networkRecovery{}
 			return err
 		}
-		s.recovery.Epoch = current.Epoch
 	}
+	s.recovery.Epoch = epoch
 	s.recovery.Attempts++
 	delay := time.Duration(min(300, 15<<min(s.recovery.Attempts, 5))) * time.Second
 	s.recovery.Next = time.Now().Add(delay)

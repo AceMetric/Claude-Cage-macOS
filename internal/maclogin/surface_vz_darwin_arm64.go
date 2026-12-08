@@ -14,7 +14,6 @@ import (
 	"errors"
 	"os"
 	"runtime"
-	"time"
 	"unsafe"
 
 	apple "github.com/Code-Hex/vz/v3"
@@ -73,30 +72,18 @@ func runVZ(ctx context.Context, machine *apple.VirtualMachine, dir string) error
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- serveLogin(runCtx, dir, vzSurface{}); C.cageLoginStop() }()
 	go func() {
-		ticker := time.NewTicker(250 * time.Millisecond)
-		defer ticker.Stop()
-		running := false
-		for {
-			select {
-			case <-runCtx.Done():
-				C.cageLoginStop()
-				return
-			case <-ticker.C:
-				state := machine.State()
-				if state == apple.VirtualMachineStateRunning {
-					running = true
-				}
-				if running && (state == apple.VirtualMachineStateStopped || state == apple.VirtualMachineStateError) {
-					C.cageLoginStop()
-					return
-				}
-			}
-		}
+		done <- serveLogin(runCtx, dir, vzSurface{})
+		// Closing an authorized login session can still dispatch to AppKit.
+		// Stop the main loop only after the socket and session have closed.
+		C.cageLoginStop()
 	}()
 	C.cageLoginLoop(ref.CageViewObject())
 	runtime.KeepAlive(machine)
-	cancel()
-	return <-done
+	select {
+	case err := <-done:
+		return err
+	default:
+		return errors.New("macOS login view exited before its socket closed")
+	}
 }

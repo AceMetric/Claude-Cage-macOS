@@ -15,13 +15,22 @@ import (
 )
 
 const (
-	GateClosed        = "closed"
-	GateChecking      = "checking"
-	GateOpen          = "open"
-	GateLease         = 90 * time.Second
-	DiagnosticHost    = "198.18.0.254"
-	DiagnosticAddress = "198.18.0.254:80"
+	GateClosed                = "closed"
+	GateChecking              = "checking"
+	GateOpen                  = "open"
+	GateReasonExpired         = "检查或监测授权已到期"
+	GateReasonProxyRevision   = "代理节点已变更，等待重新检查"
+	GateReasonUplink          = "物理网卡已变化或暂时不可用，等待恢复代理与出口"
+	GateReasonCore            = "内置代理已退出或运行配置变化，等待恢复代理与出口"
+	GateReasonGuestReboot     = "已检测到 macOS 客机重新引导，等待重新检查"
+	GateReasonBrowserSettings = "Chrome 进程或浏览器设置已变化，等待重新检查"
+	GateLease                 = 90 * time.Second
+	DiagnosticHost            = "198.18.0.254"
+	DiagnosticAddress         = "198.18.0.254:80"
 )
+
+var ErrGateChanged = errors.New("网络授权已由其他操作更新")
+var ErrGateConfigRequiresApply = errors.New("出口地址或环境设置变化，请在设置中应用后重新检测")
 
 var ErrGateClosed = errors.New("Cage 外网未放行，请在工作台完成关键检查")
 
@@ -107,6 +116,10 @@ func NewEgressGate(cfg Config) (*EgressGate, error) {
 // guest settings stay identical. Completing a previously empty anchor is also
 // allowed; both changes revoke authorization and require a fresh safety report.
 func (g *EgressGate) SyncProxyRevision(cfg Config) error {
+	return g.syncProxyRevision(cfg, nil)
+}
+
+func (g *EgressGate) syncProxyRevision(cfg Config, record func() error) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
@@ -123,11 +136,27 @@ func (g *EgressGate) SyncProxyRevision(cfg Config) error {
 		before.ExitPolicy, after.ExitPolicy = ExitPolicy{}, ExitPolicy{}
 	}
 	before.ProxyRevision, after.ProxyRevision = "", ""
-	if before != after || cfg.ProxyRevision == "" {
+	if !sameGateConfig(before, after) || cfg.ProxyRevision == "" {
 		g.mu.Unlock()
-		return errors.New("出口地址或环境设置变化需要重启环境")
+		return ErrGateConfigRequiresApply
 	}
-	connections := g.transitionLocked(GateClosed, false, "代理节点已变更，等待重新检查")
+	// Write the running record before publishing the fingerprint. On failure,
+	// revoke stale authorization and leave the synchronization retryable.
+	var err error
+	if record != nil {
+		err = record()
+	}
+	if err == nil && sameGateConfig(g.config, cfg) {
+		g.mu.Unlock()
+		return nil
+	}
+	if err != nil {
+		connections := g.closeLocked(GateReasonProxyRevision)
+		g.mu.Unlock()
+		closeGateConnections(connections)
+		return err
+	}
+	connections := g.transitionLocked(GateClosed, false, GateReasonProxyRevision)
 	g.config = cfg
 	g.state.Configuration = cfg.Fingerprint()
 	g.state.Report = nil
@@ -136,9 +165,23 @@ func (g *EgressGate) SyncProxyRevision(cfg Config) error {
 	return nil
 }
 
-func (g *EgressGate) Status() GateStatus {
+func sameGateConfig(a, b Config) bool {
+	a.ExitPolicy, b.ExitPolicy = a.ExitPolicy.Normalized(), b.ExitPolicy.Normalized()
+	ap, bp := a.GuestProfile, b.GuestProfile
+	a.GuestProfile, b.GuestProfile = nil, nil
+	return a == b && (ap == bp || ap != nil && bp != nil && *ap == *bp)
+}
+
+func (g *EgressGate) matchesConfig(cfg Config) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	return sameGateConfig(g.config, cfg)
+}
+
+func (g *EgressGate) Status() GateStatus {
+	g.mu.Lock()
+	connections := g.expireLocked()
+
 	s := g.state
 	s.Epoch = g.epoch
 	s.PolicyVerified = g.raw.Allows("tcp", netip.MustParseAddrPort("1.1.1.1:443")) &&
@@ -146,21 +189,32 @@ func (g *EgressGate) Status() GateStatus {
 		!g.raw.Allows("icmp", netip.MustParseAddrPort("1.1.1.1:1")) &&
 		!g.raw.Allows("tcp", netip.MustParseAddrPort("[2606:4700:4700::1111]:443")) &&
 		!g.raw.Allows("tcp", netip.MustParseAddrPort("127.0.0.1:17777"))
-	if s.Mode != GateClosed && !time.Now().Before(s.Until) {
-		s.Mode = GateClosed
-		s.Reason = "检查或监测授权已到期"
-	}
 	s.Connections = len(g.connections)
 	if s.Report != nil {
 		r := *s.Report
 		r.Checks = append([]SafetyCheck(nil), r.Checks...)
 		s.Report = &r
 	}
+	g.mu.Unlock()
+	closeGateConnections(connections)
 	return s
 }
 
+func leaseActive(now, until time.Time) bool {
+	// Go's monotonic clock may pause during host sleep. The wall deadline
+	// catches that case, and the monotonic deadline catches wall-clock rollback.
+	return now.Before(until) && now.Round(0).Before(until.Round(0))
+}
+
+func (g *EgressGate) expireLocked() []*gateConn {
+	if g.state.Mode != GateClosed && !leaseActive(time.Now(), g.state.Until) {
+		return g.transitionLocked(GateClosed, false, GateReasonExpired)
+	}
+	return nil
+}
+
 func (g *EgressGate) validLocked(epoch uint64) bool {
-	return g.epoch == epoch && g.state.Mode != GateClosed && time.Now().Before(g.state.Until)
+	return g.epoch == epoch && g.state.Mode != GateClosed && leaseActive(time.Now(), g.state.Until)
 }
 
 func (g *EgressGate) armLocked(duration time.Duration) {
@@ -175,11 +229,11 @@ func (g *EgressGate) armUntilLocked(until time.Time) {
 	epoch := g.epoch
 	g.timer = time.AfterFunc(time.Until(until), func() {
 		g.mu.Lock()
-		if epoch != g.epoch || time.Now().Before(g.state.Until) {
+		if epoch != g.epoch || leaseActive(time.Now(), g.state.Until) {
 			g.mu.Unlock()
 			return
 		}
-		connections := g.transitionLocked(GateClosed, false, "检查或监测授权已到期")
+		connections := g.transitionLocked(GateClosed, false, GateReasonExpired)
 		g.mu.Unlock()
 		closeGateConnections(connections)
 	})
@@ -198,6 +252,9 @@ func (g *EgressGate) transitionLocked(mode string, fault bool, reason string) []
 	g.state.Until = time.Time{}
 	if mode == GateClosed {
 		g.state.CheckID = ""
+		if reason == GateReasonGuestReboot {
+			g.state.Report = nil
+		}
 	}
 	connections := make([]*gateConn, 0, len(g.connections))
 	for c := range g.connections {
@@ -215,17 +272,76 @@ func closeGateConnections(connections []*gateConn) {
 
 func (g *EgressGate) Close(reason string) {
 	g.mu.Lock()
-	connections := g.transitionLocked(GateClosed, false, reason)
+	connections := g.closeLocked(reason)
 	g.mu.Unlock()
 	closeGateConnections(connections)
 }
 
+func (g *EgressGate) closeLocked(reason string) []*gateConn {
+	if g.state.Mode == GateClosed && g.state.Reason == reason {
+		return nil
+	}
+	return g.transitionLocked(GateClosed, false, reason)
+}
+
+// Fault toggles advance the epoch, so full-check cleanup is bound to the
+// check identity, which stays constant throughout that check.
+func (g *EgressGate) closeCheck(ctx context.Context, checkID, reason string) error {
+	g.mu.Lock()
+	if ctx.Err() != nil || checkID == "" || g.state.CheckID != checkID || g.state.Mode != GateChecking || !g.validLocked(g.epoch) {
+		g.mu.Unlock()
+		return ErrGateChanged
+	}
+	connections := g.closeLocked(reason)
+	g.mu.Unlock()
+	closeGateConnections(connections)
+	return nil
+}
+
+// A monitor observes a single lease. Renewals keep the epoch (and established
+// connections), so Until is also compared to reject observations of an older lease.
+type gateObservation struct {
+	Epoch uint64    `json:"epoch"`
+	Mode  string    `json:"mode"`
+	Until time.Time `json:"until"`
+}
+
+func (g *EgressGate) updateObserved(ctx context.Context, observation gateObservation, reportID, reason string) error {
+	g.mu.Lock()
+	if ctx.Err() != nil || g.state.Mode != observation.Mode || g.epoch != observation.Epoch ||
+		g.state.Mode == GateChecking || g.state.Mode == GateClosed && reason == "" ||
+		g.state.Mode == GateOpen && !g.validLocked(observation.Epoch) ||
+		!g.state.Until.Round(0).Equal(observation.Until) {
+		g.mu.Unlock()
+		return ErrGateChanged
+	}
+	if reason == "" {
+		err := g.renewLocked(reportID)
+		g.mu.Unlock()
+		return err
+	}
+	connections := g.closeLocked(reason)
+	g.mu.Unlock()
+	closeGateConnections(connections)
+	return nil
+}
+
 func (g *EgressGate) BeginCheck() error {
+	return g.beginCheck(context.Background(), nil)
+}
+
+func (g *EgressGate) beginCheck(ctx context.Context, observation *gateObservation) error {
 	var id [16]byte
 	if _, err := rand.Read(id[:]); err != nil {
 		return err
 	}
 	g.mu.Lock()
+	// A queued recovery may begin only from the closure it observed. Keep
+	// this guard and the transition inside the same critical section.
+	if ctx.Err() != nil || observation != nil && (observation.Mode != GateClosed || g.state.Mode != GateClosed || g.epoch != observation.Epoch) {
+		g.mu.Unlock()
+		return ErrGateChanged
+	}
 	connections := g.transitionLocked(GateChecking, false, "关键检查进行中")
 	g.state.CheckID = hex.EncodeToString(id[:])
 	g.state.IPv6LinkProbeCheck = ""
@@ -238,8 +354,17 @@ func (g *EgressGate) BeginCheck() error {
 }
 
 func (g *EgressGate) SetFault(fault bool) error {
+	return g.setFault(context.Background(), "", fault)
+}
+
+func (g *EgressGate) setFault(ctx context.Context, checkID string, fault bool) error {
 	g.mu.Lock()
-	if g.state.Mode != GateChecking || !g.validLocked(g.epoch) {
+	valid := g.state.Mode == GateChecking && g.validLocked(g.epoch)
+	if ctx.Err() != nil || checkID != "" && (!valid || g.state.CheckID != checkID) {
+		g.mu.Unlock()
+		return ErrGateChanged
+	}
+	if !valid {
 		g.mu.Unlock()
 		return ErrGateClosed
 	}
@@ -274,6 +399,10 @@ func (g *EgressGate) Grant(report SafetyReport) error {
 func (g *EgressGate) Renew(reportID string) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	return g.renewLocked(reportID)
+}
+
+func (g *EgressGate) renewLocked(reportID string) error {
 	if g.state.Mode != GateOpen || !g.validLocked(g.epoch) || g.state.Report == nil || g.state.Report.ID != reportID {
 		return ErrGateClosed
 	}
@@ -285,9 +414,10 @@ func (g *EgressGate) Renew(reportID string) error {
 }
 
 func (g *EgressGate) armReportLeaseLocked(report SafetyReport) {
-	until := time.Now().Add(GateLease)
-	if expiry := report.CreatedAt.Add(SafetyReportLifetime); expiry.Before(until) {
-		until = expiry
+	now := time.Now()
+	until := now.Add(GateLease)
+	if expiry := report.CreatedAt.Add(SafetyReportLifetime); expiry.Round(0).Before(until.Round(0)) {
+		until = now.Add(expiry.Round(0).Sub(now.Round(0)))
 	}
 	g.armUntilLocked(until)
 }
@@ -433,8 +563,10 @@ func (c *gateConn) Close() error {
 	return err
 }
 
+var errDiagnosticProxyUnavailable = errors.New("diagnostic proxy unavailable")
+
 type unavailableProxy struct{}
 
 func (unavailableProxy) DialContext(context.Context, string, string) (net.Conn, error) {
-	return nil, errors.New("proxy outage drill")
+	return nil, errDiagnosticProxyUnavailable
 }

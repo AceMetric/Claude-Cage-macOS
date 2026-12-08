@@ -115,3 +115,157 @@ func TestMissingPhysicalInterfaceClosesGateWithoutUnboundFallback(t *testing.T) 
 		t.Fatal("missing uplink removed the existing binding")
 	}
 }
+
+func TestMacOSProxyRecoveryCommitsSameEndpointOnlyAfterCoreReady(t *testing.T) {
+	for _, fails := range []bool{false, true} {
+		t.Run("core_failure_"+strconv.FormatBool(fails), func(t *testing.T) {
+			s := testServer(t)
+			cfg, err := loadConfig(s.configPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, err := managedproxy.Applied(s.profile, cfg.ProxyURL, cfg.ProxyRevision)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(s.instanceDir(), 0700); err != nil {
+				t.Fatal(err)
+			}
+			gate, err := cage.NewEgressGate(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stop, err := cage.StartGateControl(s.configPath, s.instanceDir(), gate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stop()
+			gate.Close(cage.GateReasonUplink)
+			expected := gate.Status()
+			oldStart := startProxyCore
+			defer func() { startProxyCore = oldStart }()
+			startProxyCore = func(_ context.Context, _ string, observed managedproxy.Store) error {
+				if observed.Endpoint() != before.Endpoint() || observed.Selected != before.Selected ||
+					observed.Revision != before.Revision || gate.Status().Mode != cage.GateClosed {
+					t.Fatal("rebind changed the selected route or granted early")
+				}
+				if fails {
+					return errors.New("synthetic core readiness failure")
+				}
+				return nil
+			}
+			err = s.runMacOSProxyRecovery(cfg, expected, true)
+			if (err != nil) != fails {
+				t.Fatal(err)
+			}
+			after, err := loadConfig(s.configPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store, err := managedproxy.Applied(s.profile, after.ProxyURL, after.ProxyRevision)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state := gate.Status()
+			if after.ProxyURL != cfg.ProxyURL || after.ExitPolicy != cfg.ExitPolicy || store.Selected != before.Selected ||
+				state.Configuration != after.Fingerprint() || state.Mode != cage.GateClosed {
+				t.Fatal("rebind changed the endpoint or left an inconsistent gate")
+			}
+			if fails {
+				if after.ProxyRevision != cfg.ProxyRevision || s.recovery.RunID != "" || s.proxyRebindNext.Before(time.Now()) {
+					t.Fatal("failed core start advanced the revision or skipped backoff")
+				}
+			} else if after.ProxyRevision == cfg.ProxyRevision || s.recovery.RunID != state.RunID || s.recovery.Epoch != state.Epoch {
+				t.Fatal("ready core did not schedule exactly one fresh check")
+			}
+		})
+	}
+}
+
+func TestMetadataRefreshKeepsAppliedRouteRevision(t *testing.T) {
+	s := testServer(t)
+	current, err := managedproxy.Load(s.profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := current
+	next.Sources = append([]managedproxy.Source(nil), current.Sources...)
+	const fixture = `proxies: [{name: qa, type: socks5, server: 127.0.0.1, port: 1}]`
+	if err := next.Import("test", "", []byte(fixture), current.Sources[0].ID, 8, "new usage"); err != nil {
+		t.Fatal(err)
+	}
+	if !sameAppliedProxyRoute(current, next) {
+		t.Fatal("metadata-only import appeared to change the live route")
+	}
+	next.Sources[0].Nodes[0].Config["port"] = 2
+	if sameAppliedProxyRoute(current, next) {
+		t.Fatal("route comparison ignored a changed node port")
+	}
+}
+
+func TestMacOSUplinkLossCancelsInFlightSafetyRound(t *testing.T) {
+	s := newMacWorkspaceGuest(t).s
+	cfg, err := loadConfig(s.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate, err := cage.NewEgressGate(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop, err := cage.StartGateControl(s.configPath, s.instanceDir(), gate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(stop)
+	t.Cleanup(s.closeBackground)
+	if err = gate.BeginCheck(); err != nil {
+		t.Fatal(err)
+	}
+	grantTestGate(t, gate)
+	before := gate.Status()
+	s.safety.VerifiedAt = time.Now().Add(-time.Minute)
+
+	started, cancelled := make(chan struct{}), make(chan struct{})
+	s.startNetworkSafetyObservation(func(ctx context.Context, _ cage.Config) (string, error) {
+		close(started)
+		<-ctx.Done()
+		close(cancelled)
+		return "", ctx.Err()
+	})
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("safety round did not begin")
+	}
+	s.startNetworkSafetyObservation(func(context.Context, cage.Config) (string, error) {
+		t.Error("a second safety round started")
+		return "", errors.New("overlapping safety round")
+	})
+
+	original := physicalProxyInterface
+	t.Cleanup(func() { physicalProxyInterface = original })
+	physicalProxyInterface = func(ctx context.Context) (string, error) {
+		// Renew as the route sample returns, without changing the transport
+		// epoch. A later renewal must not shield a confirmed offline route.
+		for !time.Now().Add(cage.GateLease).After(before.Until) {
+			time.Sleep(time.Millisecond)
+		}
+		if err := gate.Renew(before.Report.ID); err != nil {
+			t.Fatal(err)
+		}
+		return "", managedproxy.ErrNoPhysicalInterface
+	}
+	if s.observeMacOSProxy() {
+		t.Fatal("confirmed uplink loss was treated as healthy")
+	}
+	select {
+	case <-cancelled:
+	case <-time.After(time.Second):
+		t.Fatal("uplink loss did not cancel the existing safety round")
+	}
+	after := gate.Status()
+	if after.Mode != cage.GateClosed || after.Reason != cage.GateReasonUplink || after.Epoch != before.Epoch+1 {
+		t.Fatalf("same-epoch renewal prevented transport revocation: %+v", after)
+	}
+}

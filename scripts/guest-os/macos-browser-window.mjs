@@ -203,6 +203,7 @@ export function nativeBrowserDispatch({ window, editor, tailnet, settingsInputs,
       return value;
     }
     if (path === "/audit-recheck") {
+      if (info.login) throw failure("login_active", "请完成当前账号授权后重新检测");
       if (!observed || observed.zone !== input.timezone || observed.language.toLowerCase() !== String(input.language).toLowerCase() ||
           await settingsInputs(info) !== observed.key) throw failure("browser_recheck_needed", "Chrome 进程或浏览器设置发生变化，请重新检测");
       return { unchanged: true };

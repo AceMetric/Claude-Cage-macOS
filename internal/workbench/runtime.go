@@ -249,10 +249,6 @@ func (s *Server) monitor(ctx context.Context) {
 					}
 				}
 				timing.stage("environment_health")
-				if s.macosGuest != nil {
-					s.monitorNetworkTick()
-					timing.stage("network_tick")
-				}
 			} else {
 				timing.result = "job_running"
 			}
@@ -679,20 +675,47 @@ func (s *Server) monitorNetworkTick() {
 		timing.result = "setup_pending"
 		return
 	}
-	s.monitorProxyInterface()
-	timing.stage("physical_interface")
-	s.checkProxyHealth()
-	timing.stage("proxy_health")
-	s.monitorSafety()
+	proxyReady := true
+	if s.macosGuest != nil {
+		proxyReady = s.observeMacOSProxy()
+		timing.stage("proxy_observation")
+		if proxyReady {
+			s.startNetworkSafetyObservation(cage.ProbeExitIP)
+		}
+	} else {
+		s.monitorProxyInterface()
+		timing.stage("physical_interface")
+		s.checkProxyHealth()
+		timing.stage("proxy_health")
+		s.monitorSafety()
+	}
 	timing.stage("safety")
-	s.recoverNetwork()
+	// A queued full check needs the path back, even if its timer is due.
+	if proxyReady {
+		s.recoverNetwork()
+	}
 	timing.stage("recovery")
 	s.refreshProxySubscriptions()
 	timing.stage("subscriptions")
 }
 
 func (s *Server) monitorNetwork(ctx context.Context) {
-	s.runNetworkMonitor(ctx, s.monitorNetworkTick)
+	if s.macosGuest == nil {
+		s.runNetworkMonitor(ctx, s.monitorNetworkTick)
+		return
+	}
+	// macOS observations hold neither the lifecycle lock nor the job queue.
+	// Only admitted recovery jobs serialize with user lifecycle operations.
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		s.monitorNetworkTick()
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 // Keep scheduling and lock ownership independent of the network probes so

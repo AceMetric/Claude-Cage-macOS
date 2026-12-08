@@ -2,7 +2,9 @@ package workbench
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/sylvinus/agent-vm/internal/cage"
 	"github.com/sylvinus/agent-vm/internal/guestos"
+	"github.com/sylvinus/agent-vm/internal/managedproxy"
 )
 
 func TestExitProbeTimeoutKeepsExistingLeaseWithoutRenewing(t *testing.T) {
@@ -89,20 +92,78 @@ func TestWindowsFastPacketReconnectSchedulesFreshCheck(t *testing.T) {
 	}
 }
 
-func TestMacOSNetworkTickDispatchesRecoveryOnlyAfterSetup(t *testing.T) {
+func TestMacOSNetworkTickQueuesRecoveryWhenPathReturns(t *testing.T) {
+	original := physicalProxyInterface
+	t.Cleanup(func() { physicalProxyInterface = original })
 	for _, tc := range []struct {
-		name, setupID string
-		wantJob       bool
+		name, reason                              string
+		hasReport, setupPending, offline, unbound bool
 	}{
-		{"installed guest", "", true},
-		{"setup pending", "pending", false},
+		{name: "expired during sleep", reason: cage.GateReasonExpired, hasReport: true},
+		{name: "uplink back after boot", reason: cage.GateReasonUplink},
+		{name: "check expired after boot", reason: cage.GateReasonExpired},
+		{name: "uplink back without exit baseline", reason: cage.GateReasonUplink, unbound: true},
+		{name: "setup pending", reason: cage.GateReasonExpired, hasReport: true, setupPending: true},
+		{name: "uplink lost again", reason: cage.GateReasonExpired, hasReport: true, offline: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := testServer(t)
-			s.macosGuest = &guestos.MacOSProfile{Instance: "mac", SetupID: tc.setupID}
-			s.ready = true
+			s := newMacWorkspaceGuest(t).s
+			t.Cleanup(s.closeBackground)
+			cfg, err := loadConfig(s.configPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.unbound {
+				cfg.ExitPolicy = cage.ExitPolicy{Mode: "dynamic", Scope: "country", CountryCode: "JP"}
+				if err := writePrivate(s.configPath, cfg); err != nil {
+					t.Fatal(err)
+				}
+			}
+			gate, err := cage.NewEgressGate(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stop, err := cage.StartGateControl(s.configPath, s.instanceDir(), gate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(stop)
+			if tc.hasReport {
+				if err := gate.BeginCheck(); err != nil {
+					t.Fatal(err)
+				}
+				grantTestGate(t, gate)
+			}
+			gate.Close(tc.reason)
+			state := gate.Status()
+			startMacOSCoreObservationFixture(t, s)
+			physicalProxyInterface = func(context.Context) (string, error) { return "en0", nil }
+
+			// The last successful observation may still be recent on the
+			// monotonic clock when wake finds the wall-clock lease expired.
 			s.safety.VerifiedAt = time.Now()
-			s.recovery = networkRecovery{RunID: "isolated-retry", Next: time.Now().Add(-time.Second)}
+			before := time.Now()
+			if tc.unbound {
+				if !s.observeMacOSProxy() || s.recovery.RunID != "" {
+					t.Fatal("a reachable route scheduled automatic binding of an unset exit baseline")
+				}
+				return
+			}
+			if !s.observeMacOSProxy() || s.recovery.RunID != state.RunID || s.recovery.Epoch != state.Epoch ||
+				s.recovery.Next.Before(before.Add(3*time.Second)) || s.recovery.Next.After(time.Now().Add(3*time.Second)) {
+				t.Fatalf("healthy route did not queue a prompt recovery: %+v", s.recovery)
+			}
+			expected := s.recovery
+			if !s.observeMacOSProxy() || s.recovery != expected {
+				t.Fatal("repeated route observation scheduled a second recovery")
+			}
+			s.recovery.Next = time.Now().Add(-time.Second)
+			if tc.setupPending {
+				s.macosGuest.SetupID = "pending"
+			}
+			if tc.offline {
+				physicalProxyInterface = func(context.Context) (string, error) { return "", managedproxy.ErrNoPhysicalInterface }
+			}
 			// Inspect scheduling without starting a guest or executing a network check.
 			s.op.Lock()
 			s.monitorNetworkTick()
@@ -110,11 +171,42 @@ func TestMacOSNetworkTickDispatchesRecoveryOnlyAfterSetup(t *testing.T) {
 			s.jobs.cancelRunning()
 			s.op.Unlock()
 			s.jobs.close()
-			if (job.Running && job.Kind == "network-recovery") != tc.wantJob {
-				t.Fatalf("recovery job = %+v, want queued = %t", job, tc.wantJob)
+			want := !tc.setupPending && !tc.offline
+			if (job.Running && job.Kind == "network-recovery") != want {
+				t.Fatalf("recovery job = %+v, want queued = %t", job, want)
 			}
 		})
 	}
+}
+
+func startMacOSCoreObservationFixture(t *testing.T, s *Server) {
+	t.Helper()
+	store, err := managedproxy.Load(s.profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(managedproxy.Dir(s.profile), "config.yaml"), []byte("interface-name: en0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	socket := managedproxy.Socket(s.profile)
+	if err := os.Mkdir(filepath.Dir(socket), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(filepath.Dir(socket)) })
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/configs", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"mixed-port": store.Port, "interface-name": "en0", "unified-delay": true})
+	})
+	mux.HandleFunc("/proxies/"+managedproxy.Group, func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{"now": store.Selected})
+	})
+	server := &http.Server{Handler: mux}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = server.Close() })
 }
 
 func TestMonitorLocationFailureSchedulesRecoveryButViolationDoesNot(t *testing.T) {
@@ -249,14 +341,27 @@ func TestNetworkRecoveryDoesNotReusePriorGrant(t *testing.T) {
 	s, gate := failedMonitoringServer(t)
 	expected := s.recovery
 	called := false
-	err := s.runNetworkRecovery(expected, func() error {
+	err := s.runNetworkRecovery(expected, func(check *recoveryCheck) error {
 		called = true
 		if gate.Status().Mode != cage.GateClosed {
 			t.Fatal("opened before full check")
 		}
+		client, err := s.gateClient()
+		if err != nil {
+			return err
+		}
+		started, err := client.BeginCheckObserved(t.Context(), check.start)
+		if err != nil {
+			return err
+		}
+		check.closed, err = client.CloseCheck(t.Context(), started, "new full check failed")
+		if err != nil {
+			return err
+		}
 		return errors.New("new full check failed")
 	})
-	if !called || err == nil || gate.Status().Mode != cage.GateClosed || s.recovery.Attempts != 1 || !s.recovery.Next.After(time.Now().Add(20*time.Second)) {
+	if state := gate.Status(); !called || err == nil || state.Mode != cage.GateClosed || state.Epoch <= expected.Epoch || s.recovery.Epoch != state.Epoch ||
+		s.recovery.Attempts != 1 || !s.recovery.Next.After(time.Now().Add(20*time.Second)) {
 		t.Fatal("failed check did not remain closed with backoff", err, s.recovery)
 	}
 }
@@ -284,7 +389,7 @@ func TestNetworkRecoveryHonorsInterveningChanges(t *testing.T) {
 			case "stop":
 				s.closing = true
 			}
-			err := s.runNetworkRecovery(expected, func() error { t.Fatal("stale recovery ran"); return nil })
+			err := s.runNetworkRecovery(expected, func(*recoveryCheck) error { t.Fatal("stale recovery ran"); return nil })
 			if !errors.Is(err, context.Canceled) {
 				t.Fatal(err)
 			}
@@ -298,7 +403,7 @@ func TestNetworkRecoveryHonorsInterveningChanges(t *testing.T) {
 func TestNetworkRecoverySuccessfulFullCheckClearsRetry(t *testing.T) {
 	s, gate := failedMonitoringServer(t)
 	expected := s.recovery
-	err := s.runNetworkRecovery(expected, func() error {
+	err := s.runNetworkRecovery(expected, func(*recoveryCheck) error {
 		if err := gate.BeginCheck(); err != nil {
 			return err
 		}
@@ -330,5 +435,39 @@ func TestConfigurationMismatchDoesNotScheduleRecovery(t *testing.T) {
 	s.finishSafetyObservation(context.Background(), client, state, "", "guest observation timed out", true)
 	if s.recovery.RunID != "" || gate.Status().Mode != cage.GateClosed {
 		t.Fatal("configuration change got transient recovery")
+	}
+}
+
+func TestStaleRecoveryDoesNotClearReplacement(t *testing.T) {
+	for _, changesPause := range []bool{false, true} {
+		s, gate := failedMonitoringServer(t)
+		old := s.recovery
+		if changesPause {
+			s.safety.pauseVersion++
+		}
+		gate.Close(cage.GateReasonProxyRevision)
+		s.scheduleNetworkRecovery(gate.Status())
+		replacement := s.recovery
+		if replacement == old {
+			t.Fatal("missing replacement")
+		}
+		if err := s.runNetworkRecovery(old, func(*recoveryCheck) error { t.Fatal("stale recovery ran"); return nil }); !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		s.scheduleNetworkRecovery(gate.Status())
+		if s.recovery != replacement {
+			t.Fatal("stale or duplicate request displaced the replacement")
+		}
+	}
+}
+
+func TestFailedRecoveryDoesNotRetryANewerClosure(t *testing.T) {
+	s, gate := failedMonitoringServer(t)
+	_ = s.runNetworkRecovery(s.recovery, func(*recoveryCheck) error {
+		gate.Close(cage.GateReasonGuestReboot)
+		return errors.New("previous attachment timed out")
+	})
+	if s.recovery.RunID != "" || gate.Status().Reason != cage.GateReasonGuestReboot {
+		t.Fatal("the failed attachment took ownership of a newer closure")
 	}
 }

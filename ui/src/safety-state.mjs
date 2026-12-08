@@ -5,14 +5,19 @@ export function isSafetyCheckMessage(message) {
 export function networkState(status, now = Date.now()) {
   if (!status?.vm_running) return { mode: "stopped", label: "环境已停止" };
   const gate = status.safety?.gate;
-  if (!gate) return { mode: "unknown", label: "外网状态待确认" };
+  const phase = status.network_phase;
+  if (phase === "paused") return { mode: "closed", label: "外网已手动暂停" };
+  if (!gate)
+    return { mode: "unknown", label: phase === "reconnecting" ? "正在重新连接客机" : "外网状态待确认" };
   const until = Date.parse(gate.until);
   if (gate.mode === "open" && Number.isFinite(until) && until > now)
-    return { mode: "open", label: "外网已放行" };
+    return { mode: "open", label: phase === "verifying_lease" ? "正在验证，联网许可仍有效" : "外网已放行" };
   if (gate.mode === "checking" && Number.isFinite(until) && until > now)
     return { mode: "checking", label: "正在检查" };
-  if (gate.mode === "closed" || (Number.isFinite(until) && until <= now))
-    return { mode: "closed", label: "外网已关闭" };
+  if (gate.mode === "closed" || (Number.isFinite(until) && until <= now)) {
+    const labels = { recovering: "等待联网恢复", exit_mismatch: "出口不符合规则", reconnecting: "正在重新连接客机" };
+    return { mode: "closed", label: labels[phase] || "外网已关闭" };
+  }
   return { mode: "unknown", label: "外网状态待确认" };
 }
 

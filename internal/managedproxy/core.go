@@ -149,6 +149,38 @@ func Running(ctx context.Context, profile string, s Store) bool {
 	return checkRunning(ctx, profile, s) == nil
 }
 
+// ObserveMacOSCore separates a failed control read from a confirmed service
+// exit or an incompatible running configuration.
+func ObserveMacOSCore(ctx context.Context, profile string, s Store) (ready, known bool) {
+	apiCtx, cancel := context.WithTimeout(ctx, 1250*time.Millisecond)
+	err := checkRunning(apiCtx, profile, s)
+	cancel()
+	if err == nil {
+		return true, true
+	}
+	var failure *coreError
+	if !errors.As(err, &failure) || failure.err == nil && failure.stage != "readiness.bound-interface" {
+		return false, true
+	}
+	if ctx.Err() != nil {
+		return false, false
+	}
+	return false, macOSCoreExited(ctx, profile)
+}
+
+func macOSCoreExited(ctx context.Context, profile string) bool {
+	domain := "gui/" + strconv.Itoa(os.Getuid()) + "/" + label(profile)
+	output, err := exec.CommandContext(ctx, "/bin/launchctl", "print", domain).CombinedOutput()
+	if ctx.Err() != nil {
+		return false
+	}
+	if err != nil {
+		var exit *exec.ExitError
+		return errors.As(err, &exit) && exit.ExitCode() == 113
+	}
+	return !bytes.Contains(output, []byte("\n\tpid = ")) && bytes.Contains(output, []byte("\n\tstate = not running"))
+}
+
 func checkRunning(ctx context.Context, profile string, s Store) error {
 	var cfg struct {
 		Port         int    `json:"mixed-port"`

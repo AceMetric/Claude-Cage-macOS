@@ -3,14 +3,32 @@ package workbench
 import (
 	"context"
 	"errors"
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/guestos"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/sylvinus/agent-vm/internal/cage"
+	"github.com/sylvinus/agent-vm/internal/guestos"
 )
+
+func TestMacOSBrowserSettingsClassifiesRelayEvidence(t *testing.T) {
+	for code, want := range map[string]macOSBrowserSettings{
+		"unchanged": macOSBrowserUnchanged, "incomplete": macOSBrowserUnverified,
+		"login_active": macOSBrowserReconnect, "audit_busy": macOSBrowserReconnect,
+		"browser_recheck_needed": macOSBrowserChanged, "unexpected": macOSBrowserUnverified,
+	} {
+		t.Run(code, func(t *testing.T) {
+			t.Setenv("CAGE_BROWSER_AUDIT_RECHECK_FIXTURE", code)
+			s := testServer(t)
+			s.windowsBrowserControl = fixtureWindowsBrowserClient(t)
+			if got := s.observeMacOSBrowserSettings(t.Context(), cage.DefaultConfig()); got != want {
+				t.Fatalf("browser settings result = %d, want %d", got, want)
+			}
+		})
+	}
+}
 
 func TestIntelMacOSLayoutRequiresBoundOffscreenHardwareAndConfinedDevices(t *testing.T) {
 	const machine = "4cf5e572-6e50-43f1-887f-116a16278861"
@@ -101,6 +119,25 @@ func TestMacOSStaticExitRequiresThreeMatchingSuccessfulSamples(t *testing.T) {
 func TestMacOSWorkloadStartsNetworkSupervision(t *testing.T) {
 	s := testServer(t)
 	s.macosGuest = &guestos.MacOSProfile{Instance: "mac", User: "guestdev"}
+	cfg, err := loadConfig(s.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(s.instanceDir(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.RecordRunningAt(s.instanceDir()); err != nil {
+		t.Fatal(err)
+	}
+	gate, err := cage.NewEgressGate(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop, err := cage.StartGateControl(s.configPath, s.instanceDir(), gate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
 	checked := make(chan struct{}, 1)
 	previous := physicalProxyInterface
 	physicalProxyInterface = func(ctx context.Context) (string, error) {

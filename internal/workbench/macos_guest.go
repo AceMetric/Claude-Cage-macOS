@@ -15,7 +15,9 @@ import (
 
 	"al.essio.dev/pkg/shellescape"
 
+	"github.com/google/uuid"
 	"github.com/sylvinus/agent-vm/internal/cage"
+	"github.com/sylvinus/agent-vm/internal/diagnostics"
 	"github.com/sylvinus/agent-vm/internal/guestos"
 	"github.com/sylvinus/agent-vm/internal/host"
 	"github.com/sylvinus/agent-vm/internal/vm"
@@ -85,39 +87,106 @@ func (s *Server) checkMacOSGuest(ctx context.Context) error {
 	if err != nil {
 		return errors.New("无法验证 macOS 客机的网络门槛")
 	}
+	s.mu.Lock()
+	previousRun, previousBoot, paused := s.macOSBootRun, s.macOSBootSession, s.networkPaused
+	ready := s.ready
+	s.mu.Unlock()
+	reason := ""
 	if state.Mode != cage.GateClosed {
-		s.mu.Lock()
-		ready, paused := s.ready, s.networkPaused
-		s.mu.Unlock()
-		reason := ""
 		switch {
 		case s.macSetupPending():
 			reason = "首次系统设置期间外网关闭"
 		case paused:
 			reason = "网络保持暂停，请手动恢复后再联网"
-		case !ready:
+		case previousRun != state.RunID && !ready:
 			reason = "客机重新连接，外网等待重新检查"
 		default:
 			cfg, cfgErr := loadConfig(s.configPath)
-			if state.Mode != cage.GateOpen || cfgErr != nil || state.Report == nil || !time.Now().Before(state.Until) || state.Report.Authorizes(state.RunID, cfg.Fingerprint(), time.Now()) != nil {
+			if state.Mode != cage.GateOpen || cfgErr != nil || cfg.RequireManagedProxy(s.profile) != nil ||
+				state.Report == nil || state.Report.Authorizes(state.RunID, cfg.Fingerprint(), time.Now()) != nil {
 				reason = "网络授权未通过当前配置的完整检查"
 			}
 		}
-		if reason != "" {
-			state, err = client.Close(ctx, reason)
-			if err != nil || state.Mode != cage.GateClosed {
-				return errors.New("macOS 客机网络状态不能确认")
-			}
+	}
+	if reason != "" {
+		state, err = client.Close(ctx, reason)
+		if err != nil || state.Mode != cage.GateClosed {
+			return errors.New("macOS 客机网络状态不能确认")
 		}
 	}
 	s.publishGate(state)
+	boot, err := s.macOSBootIdentity(ctx)
+	if err != nil {
+		return err
+	}
+	rebooted := previousBoot != "" && previousRun == state.RunID && previousBoot != boot
+	if rebooted {
+		// Revoke on the same controller even if a monitor renewed its lease
+		// while SSH was returning the new boot identity.
+		if err := s.revokeNetworkNow(cage.GateReasonGuestReboot, false); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		s.ready = false
+		s.safety.Report = nil
+		s.safety.VerifiedAt = time.Time{}
+		s.macComponentsChecked = false
+		s.mu.Unlock()
+		s.closeMacOSScreenSharing()
+		s.closeWindowsBrowser()
+		s.terminals.closeAll()
+		s.closeProjectShares()
+		s.closeClientMounts()
+	}
+	if previousRun != state.RunID || previousBoot != boot {
+		_ = diagnostics.New(s.profile).Record("info", "macos-boot",
+			fmt.Sprintf("controller_pid=%d gate_run=%s guest_boot=%s previous_boot=%s same_hostagent_reboot=%t",
+				os.Getpid(), state.RunID[:min(8, len(state.RunID))], boot[:8], previousBoot[:min(8, len(previousBoot))], rebooted))
+	}
+	s.mu.Lock()
+	s.macOSBootRun, s.macOSBootSession = state.RunID, boot
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *Server) macOSBootIdentity(ctx context.Context) (string, error) {
 	probe := `test "$(uname -s)" = Darwin && [[ $(sysctl -n hw.model) == VirtualMac* ]] && test "$(id -un)" = ` +
 		shellescape.Quote(s.macosGuest.User) + ` && [[ " $(id -Gn) " != *" admin "* ]]`
 	if s.macosGuest.Backend == guestos.MacOSQEMU {
 		probe = `/usr/local/libexec/cage-guest-check --expect ` + shellescape.Quote(s.macosGuest.UUID) + ` && test "$(id -un)" = ` + shellescape.Quote(s.macosGuest.User) + ` && [[ " $(id -Gn) " != *" admin "* ]]`
 	}
-	if _, err := s.guest(ctx, probe); err != nil {
-		return errors.New("无法以已绑定的普通用户连接到这台虚拟 Mac，请检查客机身份和 SSH 登录")
+	// Unlike a wall-clock boot timestamp, the kernel boot UUID is stable
+	// across clock corrections and changes on an actual guest reboot.
+	output, err := s.guest(ctx, probe+` && /usr/sbin/sysctl -n kern.bootsessionuuid`)
+	if err != nil {
+		return "", errors.New("无法以已绑定的普通用户连接到这台虚拟 Mac，请检查客机身份和 SSH 登录")
+	}
+	session, parseErr := uuid.Parse(strings.TrimSpace(string(output)))
+	if parseErr != nil || session == uuid.Nil {
+		return "", errors.New("macOS 客机没有返回有效的启动代次")
+	}
+	return session.String(), nil
+}
+
+// Match the session attested during the last attachment. A remote restart
+// during a long safety check invalidates even completed network samples.
+var errMacOSBootChanged = errors.New("客机启动代次已变化，请重新连接并检测")
+
+func (s *Server) verifyMacOSBoot(ctx context.Context, state cage.GateStatus) error {
+	if s.macosGuest == nil {
+		return nil
+	}
+	s.mu.Lock()
+	boot, run := s.macOSBootSession, s.macOSBootRun
+	s.mu.Unlock()
+	verification, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	current, err := s.macOSBootIdentity(verification)
+	if err != nil {
+		return err
+	}
+	if run != state.RunID || boot == "" || current != boot {
+		return errMacOSBootChanged
 	}
 	return nil
 }
@@ -192,6 +261,7 @@ func (s *Server) attachMacOSGuest() error {
 	}
 	s.mu.Lock()
 	newlyReady := !s.ready && err == nil
+	state := s.safety.Gate
 	checkAfterReconnect := newlyReady && !s.closing && !s.networkPaused && !s.jobs.snapshot().Running
 	s.ready = err == nil
 	s.guestUpdateError = ""
@@ -203,8 +273,16 @@ func (s *Server) attachMacOSGuest() error {
 	s.mu.Unlock()
 	if newlyReady && !s.macSetupPending() {
 		s.restoreProjectShares()
-		if checkAfterReconnect {
-			_, _ = s.submitJob("network-recovery", s.checkNetworkIfWanted)
+		if checkAfterReconnect && state != nil {
+			switch {
+			case state.Mode == cage.GateOpen && time.Now().Before(state.Until):
+				// The same kernel boot and same hostagent still own this lease.
+			case state.Reason == cage.GateReasonGuestReboot || state.Reason == cage.GateReasonProxyRevision || state.Reason == cage.GateReasonExpired:
+				s.scheduleNetworkRecovery(*state)
+			case state.Reason == "客机重新连接，外网等待重新检查" || state.Reason == "控制服务已重新连接，外网等待重新检查" || state.Reason == "等待关键检查":
+				// First controller attachment may have no previous report.
+				_, _ = s.submitJob("network-recovery", s.checkNetworkIfWanted)
+			}
 		}
 	} else if err == nil && !s.macSetupPending() {
 		s.retryMacOSProjectShares(ctx)
@@ -213,11 +291,13 @@ func (s *Server) attachMacOSGuest() error {
 }
 
 func (s *Server) macOSLifecycleCommand(action string) error {
+	job := s.jobs.execution()
+	_ = diagnostics.New(s.profile).Record("info", "macos-boot",
+		fmt.Sprintf("controller_pid=%d lifecycle_request=%s job=%s", os.Getpid(), action, job.id))
 	ctx, cancel := context.WithTimeout(s.operationContext(), 5*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, s.exe, "guest-os", "macos", action)
 	cmd.Env = append(vm.ChildEnv(), cage.ConfigEnv+"="+s.configPath)
-	job := s.jobs.execution()
 	cmd.Stdout, cmd.Stderr = job, job
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("macOS 客机操作失败（%s）：%w", action, err)
@@ -274,6 +354,9 @@ func (s *Server) syncMacOSRegion(ctx context.Context, cfg cage.Config) error {
 }
 
 func (s *Server) stopMacOSGuest() error {
+	if s.vmRunning() {
+		_ = s.revokeNetworkNow("环境正在停止", false)
+	}
 	s.mu.Lock()
 	s.ready = false
 	s.macSetupProjectsChecked = time.Time{}

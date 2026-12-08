@@ -65,7 +65,11 @@ func TestMacOSStopStartPreservesUserNetworkIntent(t *testing.T) {
 	}
 	for _, paused := range []bool{false, true} {
 		t.Run(fmt.Sprintf("paused_%t", paused), func(t *testing.T) {
-			guest := newMacWorkspaceGuest(t, func(_ ssh.Channel, command string) (uint32, bool) {
+			guest := newMacWorkspaceGuest(t, func(ch ssh.Channel, command string) (uint32, bool) {
+				if strings.Contains(command, "kern.bootsessionuuid") {
+					_, _ = fmt.Fprintln(ch, "6b8fd124-e408-4fd3-ab98-8c589b9f0151")
+					return 0, true
+				}
 				return 0, strings.Contains(command, "uname -s")
 			})
 			s := guest.s

@@ -62,7 +62,7 @@ func (s *Server) startMonitors() {
 		for ctx.Err() == nil {
 			// Long-running maintenance jobs own their own monitor and stop it
 			// before changing guest components. Other jobs cancel observation.
-			if !s.busy() {
+			if s.macosGuest == nil && !s.busy() {
 				s.monitorSafety()
 			}
 			select {
@@ -74,9 +74,7 @@ func (s *Server) startMonitors() {
 	}()
 	go func() {
 		defer s.monitors.Done()
-		// macOS performs both probes from the same tick. Its periodic SSH
-		// attestation otherwise races this loop for the lifecycle lock.
-		if s.macosGuest == nil && (s.windowsGuest == nil || s.windowsGuest.NetworkPairingFile != "") {
+		if s.windowsGuest == nil || s.windowsGuest.NetworkPairingFile != "" {
 			s.monitorNetwork(ctx)
 		}
 	}()

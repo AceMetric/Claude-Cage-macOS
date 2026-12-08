@@ -68,6 +68,12 @@ func closeWrite(c net.Conn) error {
 	return errors.ErrUnsupported
 }
 
+type proxyConnectStatusError int
+
+func (e proxyConnectStatusError) Error() string {
+	return fmt.Sprintf("代理拒绝 CONNECT 请求（HTTP %d）；请求不会改为直连", e)
+}
+
 func proxyConnectionError(ctx context.Context, action string, err error) error {
 	// Closing a stalled handshake on cancellation can report net.ErrClosed.
 	// Preserve the operation deadline so exit monitoring can classify a timeout.
@@ -154,7 +160,7 @@ func (e *Egress) DialContext(ctx context.Context, network, addr string) (net.Con
 		return nil, proxyConnectionError(ctx, "读取代理 CONNECT 响应", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("代理拒绝 CONNECT 请求（HTTP %d）；请求不会改为直连", resp.StatusCode)
+		return nil, proxyConnectStatusError(resp.StatusCode)
 	}
 	conn.SetDeadline(time.Time{})
 	ok = true

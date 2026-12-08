@@ -59,12 +59,15 @@ export function SafetyPanel({
     report = safety.report;
   const busy = Boolean(status.job?.running),
     online = network.mode === "open";
+  const reconnecting = status.guest_system === "macos" && status.vm_running && (!status.ready || !safety.gate);
+  const canCheck = status.ready && Boolean(safety.gate);
   const passed =
     report?.checks?.filter((c) => c.critical && c.state === "passed").length ||
     0;
   const total = report?.checks?.filter((c) => c.critical).length || 0;
   const run = async () => {
     setError("");
+    if (reconnecting) return;
     if (
       status.vm_running &&
       !safety.gate &&
@@ -76,7 +79,7 @@ export function SafetyPanel({
     )
       return;
     try {
-      await api(status.ready && safety.gate ? "/safety/check" : "/start", {});
+      await api(canCheck ? "/safety/check" : "/start", {});
     } catch (e) {
       setError(e.message);
     }
@@ -115,7 +118,7 @@ export function SafetyPanel({
               {network.mode === "checking" ? "取消检测并关闭外网" : "暂停外网"}
             </button>
           )}
-          <button className="primary" disabled={busy} onClick={run}>
+          <button className="primary" disabled={busy || reconnecting} onClick={run}>
             {busy ? (
               <LoaderCircle size={15} className="spin" />
             ) : (
@@ -123,7 +126,9 @@ export function SafetyPanel({
             )}
             {busy
               ? "检查进行中"
-              : online
+              : reconnecting
+                ? "等待客机连接"
+                : online
                 ? "暂停外网并重检"
                 : status.ready && safety.gate
                   ? "重新检测"

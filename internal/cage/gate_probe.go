@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -14,6 +16,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/miekg/dns"
@@ -34,41 +37,157 @@ func ProbeExitIP(ctx context.Context, cfg Config) (string, error) {
 	return probeExitIP(ctx, e)
 }
 
+// ExitProbeReason is the fixed vocabulary for host logs and synthetic HTTP
+// failures. It excludes upstream bodies, socket addresses and credentials.
+type ExitProbeReason string
+
+const (
+	ExitProbeCanceled    ExitProbeReason = "canceled"
+	ExitProbeTimeout     ExitProbeReason = "timeout"
+	ExitProbeEOF         ExitProbeReason = "eof"
+	ExitProbeReset       ExitProbeReason = "reset"
+	ExitProbeServerError ExitProbeReason = "service_5xx"
+	ExitProbeUnavailable ExitProbeReason = "proxy_unavailable"
+	ExitProbeCertificate ExitProbeReason = "tls_certificate"
+	ExitProbeInvalid     ExitProbeReason = "invalid_response"
+	ExitProbeTransient   ExitProbeReason = "temporary_failure"
+)
+
+type exitProbeError struct {
+	reason ExitProbeReason
+	cause  error
+}
+
+func (e *exitProbeError) Error() string { return e.cause.Error() }
+func (e *exitProbeError) Unwrap() error { return e.cause }
+
+func ExitProbeFailure(err error) ExitProbeReason {
+	var failure *exitProbeError
+	var timeout net.Error
+	var status proxyConnectStatusError
+	var certificate *tls.CertificateVerificationError
+	var authority x509.UnknownAuthorityError
+	var hostname x509.HostnameError
+	var invalidCertificate x509.CertificateInvalidError
+	switch {
+	case errors.As(err, &failure):
+		return failure.reason
+	case errors.Is(err, context.Canceled):
+		return ExitProbeCanceled
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &timeout) && timeout.Timeout():
+		return ExitProbeTimeout
+	case errors.As(err, &certificate), errors.As(err, &authority), errors.As(err, &hostname), errors.As(err, &invalidCertificate):
+		return ExitProbeCertificate
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return ExitProbeEOF
+	case errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.EPIPE):
+		return ExitProbeReset
+	case errors.As(err, &status), errors.Is(err, errDiagnosticProxyUnavailable),
+		errors.Is(err, syscall.ECONNREFUSED), errors.Is(err, syscall.ENETUNREACH), errors.Is(err, syscall.EHOSTUNREACH):
+		return ExitProbeUnavailable
+	default:
+		return ExitProbeInvalid
+	}
+}
+
+func (r ExitProbeReason) Transient() bool {
+	switch r {
+	case ExitProbeTimeout, ExitProbeEOF, ExitProbeReset, ExitProbeServerError, ExitProbeTransient:
+		return true
+	}
+	return false
+}
+
+const diagnosticProbeBudget = 14 * time.Second
+
 func probeExitIP(ctx context.Context, e *Egress) (string, error) {
 	transport := &http.Transport{Proxy: nil, DialContext: e.DialContext, DisableKeepAlives: true}
 	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("probe redirect refused") }}
-	// The proxy resolves this name remotely. An IPv4-only service measures the
-	// same address family as the guest policy even when the proxy is dual-stack.
-	allTimedOut := true
-	var failures []string
-	for _, service := range []struct{ id, name, endpoint string }{
-		{"icanhazip", "主检测服务", "https://ipv4.icanhazip.com/"},
-		{"ipify", "备用检测服务", "https://api.ipify.org/"},
-	} {
-		started := time.Now()
-		ip, err := queryExitIP(ctx, client, service.endpoint)
-		if err == nil {
-			return ip, nil
+	client := &http.Client{Transport: transport, Timeout: 6 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("probe redirect refused") }}
+	// Give the primary a head start, then give either IPv4-only service a full
+	// request window. Even a stalled primary leaves time to write the guest reply.
+	return sampleExitIP(ctx, client, 900*time.Millisecond)
+}
+
+func sampleExitIP(parent context.Context, client *http.Client, stagger time.Duration) (string, error) {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	type sample struct {
+		ip  string
+		err error
+	}
+	results := make(chan sample, 2)
+	launch := func(id, endpoint string) {
+		go func() {
+			started := time.Now()
+			ip, err := queryExitIP(ctx, client, endpoint)
+			if err != nil && ctx.Err() == nil {
+				message := fmt.Sprintf("service=%s duration_ms=%d reason=%s", id, time.Since(started).Milliseconds(), ExitProbeFailure(err))
+				var status proxyConnectStatusError
+				if errors.As(err, &status) {
+					message += fmt.Sprintf(" HTTP %d", status)
+				}
+				diagnostics.Log("warn", "exit-probe", message)
+			}
+			results <- sample{ip, err}
+		}()
+	}
+	launch("icanhazip", "https://ipv4.icanhazip.com/")
+	timer := time.NewTimer(stagger)
+	defer timer.Stop()
+	fallback := timer.C
+	startFallback := func() {
+		fallback = nil
+		launch("ipify", "https://api.ipify.org/")
+	}
+	var failures []error
+	for len(failures) < 2 {
+		select {
+		case <-parent.Done():
+			return "", parent.Err()
+		case <-fallback:
+			startFallback()
+		case result := <-results:
+			if err := parent.Err(); err != nil {
+				return "", err
+			}
+			if result.err == nil {
+				return result.ip, nil
+			}
+			failures = append(failures, result.err)
+			if fallback != nil {
+				startFallback()
+			}
 		}
-		// Fixed service IDs survive URL redaction in exported diagnostics.
-		diagnostics.Log("warn", "exit-probe", fmt.Sprintf("service=%s duration_ms=%d error=%v cause=%v", service.id, time.Since(started).Milliseconds(), err, errors.Unwrap(err)))
-		failures = append(failures, service.name+"："+err.Error())
-		var networkError net.Error
-		if !errors.Is(err, context.DeadlineExceeded) && !(errors.As(err, &networkError) && networkError.Timeout()) {
-			allTimedOut = false
-		}
-		if ctx.Err() != nil {
+	}
+	a, b := ExitProbeFailure(failures[0]), ExitProbeFailure(failures[1])
+	reason := a
+	// A failed sample pair is transient only if both failures are transient.
+	// Prefer an explicit local-path or certificate failure over a service error.
+	switch {
+	case a == b:
+	case a == ExitProbeCertificate || b == ExitProbeCertificate:
+		reason = ExitProbeCertificate
+	case a == ExitProbeUnavailable || b == ExitProbeUnavailable:
+		reason = ExitProbeUnavailable
+	case a.Transient() && b.Transient():
+		reason = ExitProbeTransient
+	default:
+		reason = ExitProbeInvalid
+	}
+	detail := "两路出口检测均未取得有效 IPv4 应答"
+	for _, err := range failures {
+		var status proxyConnectStatusError
+		if errors.As(err, &status) {
+			detail += fmt.Sprintf("，代理 CONNECT 返回 HTTP %d", status)
 			break
 		}
 	}
-	if errors.Is(ctx.Err(), context.Canceled) {
-		return "", usererror.Wrap("通过所选代理查询出口 IP", ctx.Err(), "外网保持关闭。")
+	var cause error
+	if reason == ExitProbeTimeout {
+		cause = context.DeadlineExceeded
 	}
-	if allTimedOut {
-		return "", usererror.New("通过所选代理查询出口 IP", strings.Join(failures, "；"), "出口检测超时，请稍后重试。", context.DeadlineExceeded)
-	}
-	return "", errors.New("通过所选代理查询出口 IP 失败：" + strings.Join(failures, "；") + "。未能确认出口时，外网保持关闭。")
+	return "", &exitProbeError{reason, usererror.New("通过所选代理查询出口 IP", detail, "请检查网络与代理，再重新检测。", cause)}
 }
 
 func queryExitIP(ctx context.Context, client *http.Client, endpoint string) (string, error) {
@@ -76,14 +195,20 @@ func queryExitIP(ctx context.Context, client *http.Client, endpoint string) (str
 	resp, err := client.Do(req)
 	if err != nil {
 		var requestError *url.Error
-		if errors.As(err, &requestError) {
+		// Keep a client deadline wrapper intact; stripping it can turn a
+		// timeout into a plain socket-closure error.
+		if errors.As(err, &requestError) && !requestError.Timeout() {
 			err = requestError.Err
 		}
 		return "", usererror.Display("通过所选代理查询出口 IP", err, "请检查网络与代理，再重新检测。")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return "", fmt.Errorf("查询出口 IP 失败：检测服务返回 HTTP %d。请检查所选代理，稍后重新检测；外网保持关闭。", resp.StatusCode)
+		reason := ExitProbeInvalid
+		if resp.StatusCode >= 500 {
+			reason = ExitProbeServerError
+		}
+		return "", &exitProbeError{reason, fmt.Errorf("出口检测服务返回 HTTP %d", resp.StatusCode)}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
 	if err != nil {
@@ -148,7 +273,7 @@ func (g *EgressGate) dialDiagnostic(ctx context.Context) (net.Conn, error) {
 func (g *EgressGate) serveDiagnostic(parent context.Context, conn net.Conn, fault bool) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
-	ctx, cancel := context.WithTimeout(parent, 14*time.Second)
+	ctx, cancel := context.WithTimeout(parent, diagnosticProbeBudget)
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
@@ -206,7 +331,7 @@ func (g *EgressGate) serveDiagnostic(parent context.Context, conn net.Conn, faul
 	}
 	g.mu.Unlock()
 	if err != nil {
-		writeDiagnostic(conn, 503, map[string]string{"error": "proxy_unavailable"})
+		writeDiagnostic(conn, 503, map[string]string{"error": "proxy_unavailable", "reason": string(ExitProbeFailure(err))})
 		return
 	}
 	writeDiagnostic(conn, 200, map[string]string{"ip": ip})

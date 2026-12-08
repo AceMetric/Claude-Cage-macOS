@@ -181,6 +181,8 @@ func (c *windowsBrowserClient) releaseViewerInput() {
 	c.disconnectLocked()
 }
 
+var errBrowserRelayClosed = errors.New("客机浏览器连接已关闭，请恢复连接后核对操作结果")
+
 func (c *windowsBrowserClient) request(ctx context.Context, method, path string, input any) ([]byte, error) {
 	if !validWindowsBrowserRoute(method, path) {
 		return nil, browserInputError{errors.New("客机浏览器操作无效")}
@@ -193,7 +195,14 @@ func (c *windowsBrowserClient) request(ctx context.Context, method, path string,
 	if err != nil || len(body) > 128<<10 {
 		return nil, browserInputError{errors.New("客机浏览器请求过大或格式无效")}
 	}
-	c.mu.Lock()
+	// A background read must never queue behind a browser action or login.
+	if path == "/audit-recheck" {
+		if !c.mu.TryLock() {
+			return nil, windowsBrowserFailure{code: "audit_busy", message: "浏览器正在处理另一个操作"}
+		}
+	} else {
+		c.mu.Lock()
+	}
 	defer c.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -226,7 +235,7 @@ func (c *windowsBrowserClient) request(ctx context.Context, method, path string,
 	}
 	// macOS runs the browser over one SSH pipe shared by the workbench panes.
 	// Finish the in-flight reply even if a viewer leaves, preserving editor buffers.
-	if c.ownsBrowser {
+	if c.ownsBrowser && path != "/audit-recheck" {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(c.ctx, 40*time.Second)
 		defer cancel()
@@ -247,7 +256,7 @@ func (c *windowsBrowserClient) request(ctx context.Context, method, path string,
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, errors.New("客机浏览器连接已关闭，请恢复连接后核对操作结果")
+		return nil, errBrowserRelayClosed
 	}
 	data := append([]byte(nil), c.output.Bytes()...)
 	if err := ctx.Err(); err != nil {
@@ -281,6 +290,9 @@ func (c *windowsBrowserClient) request(ctx context.Context, method, path string,
 		known := map[string]string{
 			"network_unavailable":         "客机受控网络代理尚未配置",
 			"browser_network_unavailable": "客机受控网络代理尚未配置",
+			"browser_recheck_needed":      "Chrome 进程或浏览器设置发生变化，请重新检测",
+			"audit_busy":                  "客机浏览器正在进行安全检查，请稍候",
+			"login_active":                "请完成当前账号授权后重新检测",
 			"browser_unavailable":         "客机图形浏览器未就绪，请核对 GUI 登录与组件安装",
 			"browser_components_missing":  "客机浏览器组件尚未完整安装",
 			"requires_gui_login":          "请先登录并解锁 客机桌面",

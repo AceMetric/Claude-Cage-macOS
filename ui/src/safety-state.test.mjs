@@ -80,3 +80,22 @@ test("offline browser previews allow guest loopback only", () => {
   assert.equal(isGuestLocalURL("http://192.168.5.2:17777"), false);
   assert.equal(isGuestLocalURL("https://example.com"), false);
 });
+
+test("transient network phases preserve the live lease and show closed states", () => {
+  const now = Date.now();
+  const gate = { mode: "open", until: new Date(now + 1000).toISOString() };
+  const status = { vm_running: true, safety: { gate }, network_phase: "verifying_lease" };
+  assert.equal(networkState(status, now).label, "正在验证，联网许可仍有效");
+  assert.equal(networkState(status, now + 1001).mode, "closed");
+  status.network_phase = "paused";
+  assert.equal(networkState(status, now).label, "外网已手动暂停");
+  gate.mode = "closed";
+  for (const [phase, label] of [
+    ["reconnecting", "正在重新连接客机"],
+    ["recovering", "等待联网恢复"],
+    ["exit_mismatch", "出口不符合规则"],
+  ]) {
+    status.network_phase = phase;
+    assert.deepEqual(networkState(status, now), { mode: "closed", label });
+  }
+});

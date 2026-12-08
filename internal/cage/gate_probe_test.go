@@ -382,3 +382,29 @@ func TestBrowserCheckServesOnlyFixedPage(t *testing.T) {
 		}
 	}
 }
+
+type probeRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f probeRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestExitProbeStartsBackupWhilePrimaryIsStalled(t *testing.T) {
+	primaryCanceled := make(chan struct{})
+	client := &http.Client{Transport: probeRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host == "ipv4.icanhazip.com" {
+			<-req.Context().Done()
+			close(primaryCanceled)
+			return nil, req.Context().Err()
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("8.8.4.4"))}, nil
+	})}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if ip, err := sampleExitIP(ctx, client, time.Millisecond); err != nil || ip != "8.8.4.4" {
+		t.Fatalf("stalled primary hid backup evidence: %q %v", ip, err)
+	}
+	select {
+	case <-primaryCanceled:
+	case <-ctx.Done():
+		t.Fatal("winning sample left the stalled request running")
+	}
+}

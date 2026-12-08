@@ -126,6 +126,10 @@ type Server struct {
 	safetyOp                                         sync.Mutex
 	networkPaused                                    bool
 	proxyNetworkLost                                 bool
+	macOSBootRun, macOSBootSession                   string
+	proxyRebindNext                                  time.Time
+	proxyRebindAttempts                              int
+	proxyApplyRequired                               string
 	checkCancel                                      context.CancelFunc
 	lifeContext                                      context.Context
 	lifeCancel                                       context.CancelFunc
@@ -711,6 +715,9 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		"keyboard":         s.preferences.Keyboard, "auto_timezone": s.preferences.AutoTimezone, "job": s.jobs.snapshot(),
 		"location": s.location, "network_error": s.currentNetworkErrorLocked(), "can_restore": e == nil,
 		"safety": s.safety, "environment_update_required": s.guestUpdateRequired, "environment_update_error": s.guestUpdateError,
+	}
+	if s.macosGuest != nil && running {
+		view["network_phase"] = s.macOSNetworkPhaseLocked()
 	}
 	if s.windowsGuest != nil {
 		view["guest_system"] = guestos.Windows11

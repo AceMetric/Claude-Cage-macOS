@@ -14,6 +14,8 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
+var ErrNoPhysicalInterface = errors.New("未找到可用的物理 IPv4 网卡；Cage 外网保持关闭，请连接网络后重试")
+
 // PhysicalInterface uses the system's preferred reachable IPv4 hardware port.
 // A route through utun is not a physical uplink, even when it is the default.
 func PhysicalInterface(ctx context.Context) (string, error) {
@@ -33,7 +35,13 @@ func PhysicalInterface(ctx context.Context) (string, error) {
 		return "", errors.New("无法读取物理网卡，请检查主机网络后重试")
 	}
 	route, _ := exec.CommandContext(ctx, "/sbin/route", "-n", "get", "default").Output()
-	nwi, _ := exec.CommandContext(ctx, "/usr/sbin/scutil", "--nwi").Output()
+	nwi, err := exec.CommandContext(ctx, "/usr/sbin/scutil", "--nwi").Output()
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if err != nil {
+		return "", errors.New("无法读取物理网卡可达性")
+	}
 	usable := map[string]bool{}
 	interfaces, err := net.Interfaces()
 	if err != nil {
@@ -106,7 +114,7 @@ func selectPhysicalInterface(route, hardware, nwi string, usable map[string]bool
 	if len(reachable) > 0 {
 		return reachable[0], nil
 	}
-	return "", errors.New("未找到可用的物理 IPv4 网卡；Cage 外网保持关闭，请连接网络后重试")
+	return "", ErrNoPhysicalInterface
 }
 
 // BindInterface changes only the core's host transport. MATCH routing and

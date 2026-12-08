@@ -13,7 +13,7 @@ import (
 	"github.com/sylvinus/agent-vm/internal/cage"
 )
 
-func TestExitProbeTimeoutKeepsLiveTunnelUntilManualPause(t *testing.T) {
+func TestExitProbeTransientFailuresKeepLiveTunnelUntilManualPause(t *testing.T) {
 	// The loopback proxy echoes a synthetic public CONNECT target. No public
 	// network or application dialer is used by the fixture's transport.
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -77,14 +77,19 @@ func TestExitProbeTimeoutKeepsLiveTunnelUntilManualPause(t *testing.T) {
 			t.Fatalf("tunnel roundtrip failed: %q %v", buffer, err)
 		}
 	}
-	echo("before timeout")
-	s.monitorSafetyWithProbe(func(context.Context, cage.Config) (string, error) { return "", context.DeadlineExceeded })
-	if after := gate.Status(); after.Mode != cage.GateOpen || !after.Until.Equal(before.Until) || after.Epoch != before.Epoch {
-		t.Fatalf("sampling timeout changed permission: before=%+v after=%+v", before, after)
-	}
-	echo("after timeout")
-	if !strings.Contains(s.currentNetworkErrorLocked(), "超时") {
-		t.Fatal("sampling timeout was not visible")
+	for _, failure := range []error{context.DeadlineExceeded, io.EOF} {
+		s.monitorSafetyWithProbe(func(context.Context, cage.Config) (string, error) { return "", failure })
+		if after := gate.Status(); after.Mode != cage.GateOpen || !after.Until.Equal(before.Until) || after.Epoch != before.Epoch {
+			t.Fatalf("temporary probe failure changed permission: before=%+v after=%+v", before, after)
+		}
+		echo("after " + failure.Error())
+		want := "正在重试"
+		if failure == context.DeadlineExceeded {
+			want = "超时"
+		}
+		if !strings.Contains(s.currentNetworkErrorLocked(), want) {
+			t.Fatal("sampling failure was not visible")
+		}
 	}
 	if err := s.pauseNetworkNow("手动暂停"); err != nil {
 		t.Fatal(err)
